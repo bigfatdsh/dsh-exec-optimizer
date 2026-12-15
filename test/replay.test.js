@@ -7,6 +7,7 @@ import test from 'node:test'
 
 import {
   MAX_RECORDED_ARGS,
+  MIN_RECORDED_ARGS,
   RetrySlots,
   failedFields,
   isPlainObject,
@@ -15,7 +16,7 @@ import {
   retryHint,
 } from '../lib/replay.js'
 
-test('isPlainObject：数组、null、类实例都不算普通对象', () => {
+test('isPlainObject：数组与 null 不算普通对象；对象字面量与类实例算', () => {
   assert.equal(isPlainObject({}), true)
   assert.equal(isPlainObject([]), false)
   assert.equal(isPlainObject(null), false)
@@ -45,17 +46,30 @@ test('failedFields：从两条宿主报错文案里抠出字段名', () => {
 })
 
 test('failedFields：最多 6 个，不重复', () => {
-  const text = '"a" "b" "a" "c" "d" "e" "f" "g"'
+  const text = ['a', 'b', 'a', 'c', 'd', 'e', 'f', 'g']
+    .map((name) => `"${name}" must be a string`)
+    .join('; ')
   const fields = failedFields(text)
   assert.equal(fields.length, 6)
   assert.deepEqual(fields, ['a', 'b', 'c', 'd', 'e', 'f'])
+})
+
+test('failedFields：枚举值/数组里的值不会被当成字段', () => {
+  assert.deepEqual(
+    failedFields('invalid arguments: "format" must be one of ["pdf","docx"]'),
+    ['format'],
+  )
+  assert.deepEqual(
+    failedFields('invalid arguments: "nested.count" must be an integer; "x" is not a declared property'),
+    ['nested.count', 'x'],
+  )
 })
 
 test('retryHint：点名出错的字段，且足够短', () => {
   const hint = retryHint('edit', 'invalid arguments: "path" must be a string')
   assert.match(hint, /retry_tool/)
   assert.match(hint, /path/)
-  assert.ok(hint.length < 200)
+  assert.ok(hint.length < 120, `提示会随历史反复重发，必须短（当前 ${hint.length} 字符）`)
 })
 
 test('retryHint：retry_tool 自己失败时不提示重放自己；抠不到字段也不提示', () => {
@@ -64,7 +78,7 @@ test('retryHint：retry_tool 自己失败时不提示重放自己；抠不到字
 })
 
 test('RetrySlots：记住失败，按 agent 分组，取最近一条', () => {
-  const slots = new RetrySlots()
+  const slots = new RetrySlots({ minArgs: 0 })
   slots.record('a', 'edit', { path: '/x' }, 'err1')
   slots.record('a', 'read', { path: '/y' }, 'err2')
   assert.equal(slots.peek('a').name, 'read')
@@ -73,7 +87,7 @@ test('RetrySlots：记住失败，按 agent 分组，取最近一条', () => {
 })
 
 test('RetrySlots：每个 agent 只留最近 N 条（超出丢最旧的）', () => {
-  const slots = new RetrySlots({ perAgent: 2 })
+  const slots = new RetrySlots({ perAgent: 2, minArgs: 0 })
   slots.record('a', 't1', { i: 1 }, 'e')
   slots.record('a', 't2', { i: 2 }, 'e')
   slots.record('a', 't3', { i: 3 }, 'e')
@@ -83,7 +97,7 @@ test('RetrySlots：每个 agent 只留最近 N 条（超出丢最旧的）', () 
 })
 
 test('RetrySlots：agent 数量有上限，超了丢最旧的', () => {
-  const slots = new RetrySlots({ maxAgents: 2 })
+  const slots = new RetrySlots({ maxAgents: 2, minArgs: 0 })
   slots.record('a', 't', {}, 'e')
   slots.record('b', 't', {}, 'e')
   slots.record('c', 't', {}, 'e')
@@ -93,14 +107,25 @@ test('RetrySlots：agent 数量有上限，超了丢最旧的', () => {
 })
 
 test('RetrySlots：超大参数不记（记了也是白占内存）', () => {
-  const slots = new RetrySlots({ maxArgs: 50 })
+  const slots = new RetrySlots({ maxArgs: 50, minArgs: 0 })
   assert.equal(slots.record('a', 't', { blob: 'x'.repeat(100) }, 'e'), false)
   assert.equal(slots.peek('a'), undefined)
   assert.equal(slots.dropped, 1)
 })
 
-test('RetrySlots：非对象参数、空 agent 键、retry_tool 自身都不记', () => {
+test('RetrySlots：太小参数不记（净收益为负），默认下限 2KB', () => {
   const slots = new RetrySlots()
+  assert.equal(slots.record('a', 'read', { path: '/x' }, 'e'), false)
+  assert.equal(slots.peek('a'), undefined)
+  assert.equal(slots.skipped, 1)
+  const large = { blob: 'x'.repeat(MIN_RECORDED_ARGS) }
+  assert.equal(slots.record('a', 'write', large, 'e'), true)
+  assert.equal(slots.peek('a').name, 'write')
+  assert.equal(slots.dropped, 0)
+})
+
+test('RetrySlots：非对象参数、空 agent 键、retry_tool 自身都不记', () => {
+  const slots = new RetrySlots({ minArgs: 0 })
   assert.equal(slots.record('a', 't', 'raw string', 'e'), false)
   assert.equal(slots.record('', 't', {}, 'e'), false)
   assert.equal(slots.record('a', 'retry_tool', {}, 'e'), false)
@@ -108,7 +133,7 @@ test('RetrySlots：非对象参数、空 agent 键、retry_tool 自身都不记'
 })
 
 test('RetrySlots：clear 丢掉一个会话', () => {
-  const slots = new RetrySlots()
+  const slots = new RetrySlots({ minArgs: 0 })
   slots.record('a', 't', {}, 'e')
   slots.clear('a')
   assert.equal(slots.peek('a'), undefined)
@@ -131,4 +156,5 @@ test('planReplay：没有记录、参数坏了、补丁不是对象，都给出�
 
 test('MAX_RECORDED_ARGS 是个有界的值（内存纪律）', () => {
   assert.ok(Number.isInteger(MAX_RECORDED_ARGS) && MAX_RECORDED_ARGS > 0 && MAX_RECORDED_ARGS <= 8192)
+  assert.ok(Number.isInteger(MIN_RECORDED_ARGS) && MIN_RECORDED_ARGS > 0 && MIN_RECORDED_ARGS < MAX_RECORDED_ARGS)
 })

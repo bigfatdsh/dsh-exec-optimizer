@@ -91,7 +91,7 @@ test('纯空白填充的合法 JSON 会被压（这正是要省的情形）', ()
 test('短于门槛、或收益不足 1% 的块不动', () => {
   assert.equal(compactJsonText('{"a": 1}'), null)
   const nearlyMinified = `{"padding":"${'x'.repeat(600)}", "n": 1}`
-  // 只省两个空格（< 2%），不折腾。
+  // 只省两个空格（< 1%），不折腾。
   assert.equal(compactJsonText(nearlyMinified), null)
 })
 
@@ -128,6 +128,8 @@ test('compactJsonContent：只动文本块，富内容与顺序原样保留', ()
   const result = compactJsonContent(blocks, { minChars: 0 })
   assert.equal(result.changed, true)
   assert.equal(result.saved, pretty.length - compactJsonText(pretty, { minChars: 0 }).text.length)
+  assert.equal(result.count, 1)
+  assert.ok(result.tokensSaved > 0)
   assert.equal(result.content[0].type, 'text')
   assert.equal(result.content[1], image)
   assert.equal(result.content[2].text, 'not json')
@@ -139,12 +141,14 @@ test('compactJsonContent：没有可压的块时原数组返回，changed=false'
   const result = compactJsonContent(blocks)
   assert.equal(result.changed, false)
   assert.equal(result.saved, 0)
+  assert.equal(result.count, 0)
+  assert.equal(result.tokensSaved, 0)
   assert.equal(result.content, blocks)
 })
 
 test('内容块不是数组时不抛错', () => {
   for (const value of [null, undefined, 'text', 42, {}]) {
-    assert.deepEqual(compactJsonContent(value), { content: value, changed: false, saved: 0 })
+    assert.deepEqual(compactJsonContent(value), { content: value, changed: false, saved: 0, count: 0, tokensSaved: 0 })
   }
 })
 

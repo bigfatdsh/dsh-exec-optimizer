@@ -1,9 +1,9 @@
 {
   "name": "dsh-exec-optimizer",
-  "version": "1.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
-  "description": "执行优化：输入栏右侧「执行优化」面板里的七个开关，全部挂在 DSH 公开契约的钩子上，没有一处包住模型调用。并行工具调用纪律、失败重放（只发改动字段）、工具结果发送前上限+落盘、不动已发内容（让内置裁剪器无事可做）、复读抑制、工具说明按需加载、提前自动压缩。所有失败方向都是「原样工作」，不会让请求失败。",
+  "description": "执行优化（DSH 0.3.0-rc.2）：输入栏右侧「执行优化」面板里的三个开关——并行工具调用纪律、失败重放（只发改动字段，retry_tool 按 agent 失败后懒注册）、整块 JSON 无损压缩。面板与端点显示运行统计；附可复现 benchmark 与净收益报告。工具结果截断由 dsh-tool-token-optimizer 单独负责。全部挂在 DSH 公开契约的钩子上，没有一处包住模型调用；失败方向一律原样工作。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -14,11 +14,12 @@
     "retry",
     "edit-and-replay",
     "context",
-    "compaction",
-    "prompt-cache",
-    "lazy-tools"
+    "json-compact"
   ],
   "license": "MIT",
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4.0"
+  },
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
@@ -28,14 +29,17 @@
   },
   "files": [
     "lib",
+    "tools",
+    "bench-report.md",
+    "bench-report.json",
     "cordis.patch.yml",
     "README.md",
-    "bench-report.md",
-    "bench-report.json"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "meta": {
     "title": "执行优化",
-    "description": "七个开关：并行纪律、失败重放、结果上限、不动已发内容、复读抑制、按需加载、提前压缩。"
+    "description": "三个开关：并行纪律、失败重放、JSON 无损压缩。"
   },
   "dsh": {
     "bundle": {
@@ -51,7 +55,6 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "verify": "node tools/verify-client-bundle.mjs",
-    "live": "node tools/live-verify.mjs",
     "bench": "node tools/bench.mjs"
   }
 }

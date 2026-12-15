@@ -1,57 +1,62 @@
+#!/usr/bin/env node
 /**
- * dsh-exec-optimizer 测评台。
+ * dsh-exec-optimizer 2.1.x 测评台。
  *
- * ## 口径
+ * 覆盖当前三个功能，并给出可复现的净收益口径：
+ *   1. JSON 压缩：可复现的工具结果语料（真实仓库文件 + 真实形状的 JSON/文本）
+ *      上的字符与估算 token 节省；非 JSON/代码/嵌入 JSON 片段保持原样；
+ *   2. 并行纪律与纠偏：常驻提示词成本、提醒成本、命中模拟、合并省下的轮次；
+ *   3. 失败重放：2.0.0 历史基线（assumed，无法在本仓库重跑）vs 当前按需注册成本、
+ *      失败提示长度、按失败规模计算的净收益、保本剩余请求数与采用率保本点；
+ *      并跑一个最小宿主模拟拿真实统计。
  *
- * 每一行都标了它是**实测**还是**推算**：
+ * 口径与宿主 `@deepseek-ai/dsh-token-meter` 一致：CHARS_PER_TOKEN = 4，
+ * 每个内容块 BLOCK_OVERHEAD = 4。所有“推算”都把假设写进 report.assumptions。
  *
- *   * 实测（measured）：把真实/真实形状的输入喂进本插件发布的那几个纯函数，
- *     数出来的字符与文件字节。复现方式就是跑这个脚本本身。
- *   * 推算（computed）：需要"会话有多长、一轮上下文多大"这类本机没有的事实，
- *     所以把假设写在 `assumptions` 里，算式一并写出来，谁都能改数重算。
- *
- * token 换算与宿主 `dsh-token-meter` 同一口径：`CHARS_PER_TOKEN = 4`，
- * 每个内容块再加 `BLOCK_OVERHEAD = 4`。所以这里的 token 数与面板/宿主对得上。
- *
- * 跑法：`node tools/bench.mjs [--json <路径>]`。
- *
- * @module dsh-exec-optimizer/bench
+ * 跑法：`node tools/bench.mjs`（或 Electron 自带 Node）。
+ * 本脚本不读用户日志、不访问网络、不调用模型。
  */
 
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, readdirSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { capText, planCap } from '../lib/spill.js'
-import { mergeArgs, retryHint } from '../lib/replay.js'
-import { RepeatTracker } from '../lib/repeat.js'
-import { DEFAULT_CORE, splitSchemas, toolIndex } from '../lib/lazy.js'
-import { hostThreshold } from '../lib/pressure.js'
-import { PARALLEL_SECTION, RETRY_SECTION, LAZY_SECTION, repeatReminder } from '../lib/sections.js'
-import { retryTool, loadTool } from '../lib/tool-defs.js'
-import { DEFAULT_CAP_CHARS } from '../lib/optimize.js'
+import { apply } from '../lib/index.js'
+import { compactJsonContent, stripJsonWhitespace } from '../lib/json-compact.js'
+import {
+  BLOCK_OVERHEAD,
+  CHARS_PER_TOKEN,
+  estimateTextTokens,
+  toolSchemaChars,
+  toolSchemaTokens,
+} from '../lib/metrics.js'
+import { MAX_RECORDED_ARGS, MIN_RECORDED_ARGS, RetrySlots, retryHint } from '../lib/replay.js'
+import { PARALLEL_SECTION, batchingReminder } from '../lib/sections.js'
+import { CallPattern } from '../lib/singlecall.js'
+import { retryTool } from '../lib/tool-defs.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
+const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 
-/** 与宿主 dsh-token-meter 一致的估算系数。 */
-const CHARS_PER_TOKEN = 4
-const BLOCK_OVERHEAD = 4
+/** 与 2.0.0 相同的上下文重发假设；baseline200 是 2.0.0 历史记录值。 */
+const ASSUMPTIONS = {
+  charsPerToken: CHARS_PER_TOKEN,
+  blockOverhead: BLOCK_OVERHEAD,
+  contextCharsPerRequest: 120_000,
+  parallelScenario: { requests: 1000, merges: 10 },
+  retryRemainingRequests: [1, 4, 10, 20],
+  retryMinArgsChars: MIN_RECORDED_ARGS,
+  retryMaxArgsChars: MAX_RECORDED_ARGS,
+  retryAdoptionAssumption: '基准净收益假设模型 100% 采用重放；若采用率为 p，期望净 = p×省下参数重生成 − schema − 提示×R；采用率/提示缓存影响未离线量化',
+  baseline200Source: '2.0.0 历史值来自删前版本记录（备份 bench-report/README），当前仓库没有 1.x/2.0 旧实现，无法在本仓库重跑',
+  baseline200: {
+    retrySectionChars: 449,
+    retrySchemaChars: 585,
+    retryHintChars: 103,
+  },
+}
 
-/**
- * 估算 token。
- *
- * @param {number} chars - 字符数。
- * @returns {number} 估算 token 数。
- */
-const tokens = (chars) => Math.ceil(chars / CHARS_PER_TOKEN)
-
-/**
- * 一行结果。
- *
- * @param {object} row - `{ feature, metric, before, after, unit, kind, note }`。
- * @returns {object} 补齐派生字段的行。
- */
 function row(input) {
   const saved = input.before - input.after
   return {
@@ -61,517 +66,836 @@ function row(input) {
     after: input.after,
     saved,
     savedPct: input.before > 0 ? Math.round((saved / input.before) * 1000) / 10 : 0,
-    unit: input.unit,
-    kind: input.kind,
+    unit: input.unit ?? 'chars',
+    kind: input.kind ?? 'measured',
     note: input.note ?? '',
   }
 }
 
-// ---------------------------------------------------------------------------
-// 素材：真实形状的"大结果"
-// ---------------------------------------------------------------------------
-
-/**
- * 造一批工具结果素材。
- *
- * 除 `repo-source` 直接读仓库里真实的 `lib/index.js` 之外，其余按真实观测到的形状
- * 生成（本机实测见过 5 万字符级的 bash 输出、数万字符的 grep 结果）。
- *
- * @returns {Array<{name: string, text: string, tool: string}>} 素材。
- */
-function fixtures() {
-  /** @type {Array<{name: string, text: string, tool: string}>} */
-  const out = []
-
-  // 1. 真实文件：本插件自己**最大**的那个源文件（发布物之一），保证素材是真实的代码文本。
-  const libDir = join(ROOT, 'lib')
-  const largest = readdirSync(libDir)
-    .map((name) => join(libDir, name))
-    .sort((a, b) => statSync(b).size - statSync(a).size)[0]
-  const source = readFileSync(largest, 'utf8')
-  out.push({ name: 'repo-source', text: source, tool: 'read' })
-  // 这条只是对照：cacheSafe 关闭时 `read` 不裁（宿主 readMaxBytes = 50KB）。
-  out.push({ name: 'repo-source-via-bash', text: source, tool: 'bash' })
-
-  // 2. 测试运行器输出：一堆 ok/耗时行 + 末尾失败堆栈。
-  const tests = []
-  for (let index = 0; index < 900; index += 1) {
-    tests.push(`✔ case ${index}: does the thing (${(index % 37) / 10}ms)`)
-  }
-  tests.push('✖ case 900: fails', '  AssertionError: expected 1 to equal 2', '    at test/x.js:12:3')
-  out.push({ name: 'test-runner', text: tests.join('\n'), tool: 'bash' })
-
-  // 3. grep 结果：几百条命中行。
-  const grep = []
-  for (let index = 0; index < 1200; index += 1) {
-    grep.push(`lib/mod-${index % 40}.js:${index}:  const value${index} = compute(${index}, "${'x'.repeat(20)}")`)
-  }
-  out.push({ name: 'grep-hits', text: grep.join('\n'), tool: 'grep' })
-
-  // 4. JSON 接口导出。
-  const records = []
-  for (let index = 0; index < 260; index += 1) {
-    records.push({ id: `rec-${index}`, name: `record ${index}`, tags: ['a', 'b'], score: index * 1.5 })
-  }
-  out.push({ name: 'json-dump', text: JSON.stringify({ data: records }, null, 2), tool: 'bash' })
-
-  // 5. 压缩产物：一行超长的 minified JS。
-  out.push({ name: 'minified-bundle', text: `var a=${'x'.repeat(60000)};`, tool: 'read' })
-
-  // 6. 目录清单。
-  const listing = ['total 4096']
-  for (let index = 0; index < 600; index += 1) {
-    listing.push(`-rw-r--r--  1 user  staff  ${1000 + index}  Jan  1 00:00  file-${index}.txt`)
-  }
-  out.push({ name: 'dir-listing', text: listing.join('\n'), tool: 'bash' })
-
-  // 7. 构建/错误日志：大量重复行 + 关键报错。
-  const log = []
-  for (let index = 0; index < 800; index += 1) log.push(`[build] compiling module ${index}/800`)
-  log.push('[build] ERROR: cannot resolve ./missing.js', '  at build.js:88', '  at run.js:12')
-  out.push({ name: 'build-log', text: log.join('\n'), tool: 'bash' })
-
-  return out
-}
+const pretty = (value, space = 2) => JSON.stringify(value, null, space)
+const sum = (list, key) => list.reduce((total, item) => total + item[key], 0)
 
 // ---------------------------------------------------------------------------
-// 各项测评
+// 语料：真实仓库文件 + 真实形状的 JSON/文本（不读用户日志）
 // ---------------------------------------------------------------------------
+function corpus() {
+  const fixtures = []
+  const pkgText = readFileSync(join(ROOT, 'package.json'), 'utf8')
+  fixtures.push({ name: 'read-json-package', tool: 'read', category: 'whole-json', text: pkgText })
 
-/**
- * 结果上限 + 落盘（实测）。
- *
- * @returns {{rows: object[], detail: object[]}} 结果。
- */
-function benchResultCap() {
-  const dir = mkdtempSync(join(tmpdir(), 'optimizer-bench-'))
-  const rows = []
-  const detail = []
-  try {
-    for (const fixture of fixtures()) {
-      const before = fixture.text.length
-      const capped = capText({
-        text: fixture.text,
-        dir,
-        sessionId: 'bench',
-        callId: fixture.name,
-        capChars: DEFAULT_CAP_CHARS,
-      })
-      const after = capped === undefined ? before : capped.text.length
-      const back = capped === undefined ? fixture.text : readFileSync(capped.path, 'utf8')
-      const lossless = back === fixture.text
-      detail.push({ fixture: fixture.name, tool: fixture.tool, before, after, lossless, path: capped?.path ?? null })
-      rows.push(
-        row({
-          feature: '结果上限',
-          metric: `cap(${fixture.name})`,
-          before,
-          after,
-          unit: 'chars',
-          kind: 'measured',
-          note: lossless ? '全文落盘且逐字节回读一致' : '未裁剪',
-        }),
-      )
+  const packages = Array.from({ length: 70 }, (_, index) => ({
+    name: `@acme/pkg-${String(index).padStart(3, '0')}`,
+    current: `1.${index % 9}.0`,
+    wanted: `1.${index % 9}.3`,
+    latest: `2.${index % 5}.1`,
+    location: `/Users/dev/project/node_modules/@acme/pkg-${String(index).padStart(3, '0')}`,
+    type: index % 3 === 0 ? 'devDependencies' : 'dependencies',
+  }))
+  fixtures.push({
+    name: 'bash-npm-outdated',
+    tool: 'bash',
+    category: 'whole-json',
+    text: pretty({ fetchedAt: '2026-12-15T00:00:00.000Z', packages }),
+  })
+
+  const matches = Array.from({ length: 80 }, (_, index) => ({
+    file: `/repo/src/modules/module-${index % 17}.ts`,
+    line: 10 + index * 3,
+    column: 5 + (index % 9),
+    match: `const value${index} = compute(${index}, "  spaces  inside  ")`,
+  }))
+  fixtures.push({
+    name: 'grep-matches-json',
+    tool: 'grep',
+    category: 'whole-json',
+    text: pretty({ pattern: 'compute', path: '/repo/src', count: matches.length, matches }),
+  })
+
+  const messages = Array.from({ length: 26 }, (_, index) => {
+    if (index % 3 === 0) {
+      return {
+        role: 'user',
+        content: [{ type: 'text', text: `Inspect module ${index}  and  report  gaps` }],
+      }
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
+    if (index % 3 === 1) {
+      return {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: `Reading module ${index} now.` },
+          {
+            type: 'tool-call',
+            id: `call-${index}`,
+            name: 'read',
+            arguments: JSON.stringify({ path: `/repo/src/module-${index}.ts`, offset: 1, limit: 200 }),
+          },
+        ],
+      }
+    }
+    return {
+      role: 'tool',
+      callId: `call-${index - 1}`,
+      content: [{ type: 'text', text: `export const module${index} = ${index}` }],
+      isError: false,
+    }
+  })
+  fixtures.push({
+    name: 'session-export-json',
+    tool: 'bash',
+    category: 'whole-json',
+    text: pretty({
+      sessionId: 'sess-demo-0001',
+      model: 'deepseek-flash',
+      messages,
+      usage: { inputTokens: 18420, outputTokens: 1337 },
+    }),
+  })
+
+  const properties = {}
+  for (let index = 0; index < 16; index += 1) {
+    properties[`field_${index}`] = {
+      type: index % 4 === 0 ? 'string' : index % 4 === 1 ? 'number' : index % 4 === 2 ? 'boolean' : 'array',
+      description: `A field with "quotes", newline\n and unicode 中文 ${index}`,
+      ...(index % 4 === 3 ? { items: { type: 'string' } } : {}),
+    }
   }
-  return { rows, detail }
+  fixtures.push({
+    name: 'tool-schema-json',
+    tool: 'read',
+    category: 'whole-json',
+    text: pretty({ $schema: 'https://json-schema.org/draft/2020-12/schema', title: 'Demo', type: 'object', properties, required: ['field_0', 'field_1'], additionalProperties: false }),
+  })
+
+  const listing = Array.from({ length: 110 }, (_, index) => ({
+    name: `entry-${String(index).padStart(3, '0')}.ts`,
+    size: 120 + index * 37,
+    modified: `2026-12-${String(1 + (index % 15)).padStart(2, '0')}T10:20:30.000Z`,
+    type: index % 5 === 0 ? 'directory' : 'file',
+  }))
+  fixtures.push({ name: 'bash-dir-list', tool: 'bash', category: 'whole-json', text: pretty(listing) })
+
+  fixtures.push({
+    name: 'read-tsconfig-json',
+    tool: 'read',
+    category: 'whole-json',
+    text: pretty({
+      compilerOptions: {
+        target: 'ES2022',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        strict: true,
+        noUncheckedIndexedAccess: true,
+        paths: { '@/*': ['./src/*'], '@tests/*': ['./test/*'] },
+      },
+      include: ['src/**/*.ts', 'test/**/*.ts'],
+      exclude: ['node_modules', 'dist'],
+      references: [{ path: './packages/core' }, { path: './packages/cli' }],
+    }, 4),
+  })
+
+  fixtures.push({
+    name: 'json-escaped-strings',
+    tool: 'bash',
+    category: 'whole-json',
+    text: pretty({
+      note: 'line one\tline two\nquote " and brace } and bracket ]',
+      unicode: '中文 空白 必须 保留',
+      nested: { values: ['a  b', 'c\td', 'e\nf'] },
+      numbers: [1.0, 1e21, 9007199254740993, -0.5],
+      padding: 'x'.repeat(400),
+    }),
+  })
+
+  const minified = { data: Array.from({ length: 60 }, (_, index) => ({ id: index, name: `rec-${index}` })) }
+  fixtures.push({ name: 'json-minified', tool: 'bash', category: 'whole-json-minified', text: JSON.stringify(minified) })
+  fixtures.push({ name: 'json-short-pretty', tool: 'bash', category: 'whole-json-short', text: pretty({ ok: true, n: 1 }) })
+
+  const ndjson = Array.from({ length: 30 }, (_, index) => JSON.stringify({ event: 'tool/call', index, ok: true })).join('\n')
+  fixtures.push({ name: 'ndjson-events', tool: 'bash', category: 'not-whole-json', text: ndjson })
+
+  fixtures.push({
+    name: 'hybrid-log-with-json',
+    tool: 'bash',
+    category: 'not-whole-json',
+    text: ['[build] start', 'response body:', pretty({ status: 'ok', items: Array.from({ length: 20 }, (_, i) => ({ i })) }), '[build] done'].join('\n'),
+  })
+
+  const source = readFileSync(join(ROOT, 'lib', 'optimize.js'), 'utf8')
+  fixtures.push({ name: 'read-repo-source', tool: 'read', category: 'text', text: source })
+
+  const hits = []
+  for (const file of readdirSync(join(ROOT, 'lib')).filter((name) => name.endsWith('.js')).sort()) {
+    const lines = readFileSync(join(ROOT, 'lib', file), 'utf8').split('\n')
+    lines.forEach((line, index) => {
+      if (line.includes('retry') || line.includes('function')) hits.push(`lib/${file}:${index + 1}:${line}`)
+    })
+  }
+  fixtures.push({ name: 'grep-source-hits', tool: 'grep', category: 'text', text: hits.slice(0, 180).join('\n') })
+
+  const runner = Array.from({ length: 110 }, (_, index) =>
+    `✔ case ${index}: does the thing with a realistic name (${((index % 17) / 10).toFixed(1)}ms)`)
+  runner.push('ℹ tests 1; pass 1; fail 0')
+  fixtures.push({ name: 'test-runner-output', tool: 'bash', category: 'text', text: runner.join('\n') })
+
+  const doc = ['# Project notes', '', ...Array.from({ length: 60 }, (_, index) => `- item ${index}: keep the prose, code and JSON examples unchanged`)].join('\n')
+  fixtures.push({ name: 'read-markdown', tool: 'read', category: 'text', text: doc })
+  return fixtures
 }
 
-/**
- * 与内置裁剪器对齐（实测：算阈值，推算：被改写的结果条数）。
- *
- * @param {object[]} detail - 上一节的结果明细。
- * @returns {object[]} 行。
- */
-function benchCacheSafe(detail) {
-  const prunerThreshold = 8192 // dsh-base 里 tool-result-pruner 的出厂配置
-  // cacheSafe 打开时 `read` 也一起裁，所以这里不再排除 read——留下的任何一条
-  // 超过阈值的结果，都是内置裁剪器下一次压缩时**还会改写**的东西。
-  const wouldPrune = detail.filter((item) => item.before > prunerThreshold)
-  const stillPrunable = detail.filter((item) => item.after > prunerThreshold && item.after === item.before)
-  return [
+function benchJson() {
+  const fixtures = corpus()
+  const details = []
+  for (const fixture of fixtures) {
+    const beforeChars = fixture.text.length
+    const beforeTokens = beforeChars === 0 ? 0 : estimateTextTokens(beforeChars) + BLOCK_OVERHEAD
+    const result = compactJsonContent([{ type: 'text', text: fixture.text }])
+    const afterText = result.content[0]?.text ?? fixture.text
+    const afterChars = afterText.length
+    const afterTokens = afterChars === 0 ? 0 : estimateTextTokens(afterChars) + BLOCK_OVERHEAD
+    let lossless = true
+    if (result.changed) {
+      assert.deepEqual(JSON.parse(afterText), JSON.parse(fixture.text), `${fixture.name}: JSON value changed`)
+      const trimmed = fixture.text.replace(/^\uFEFF/, '').trim()
+      assert.equal(afterText, stripJsonWhitespace(trimmed), `${fixture.name}: bytes outside strings changed`)
+    }
+    details.push({
+      name: fixture.name,
+      tool: fixture.tool,
+      category: fixture.category,
+      beforeChars,
+      afterChars,
+      savedChars: result.saved,
+      beforeTokens,
+      afterTokens,
+      savedTokens: beforeTokens - afterTokens,
+      changed: result.changed,
+      lossless,
+    })
+  }
+  const whole = details.filter((item) => item.category.startsWith('whole-json'))
+  const total = {
+    count: details.length,
+    compressed: details.filter((item) => item.changed).length,
+    beforeChars: sum(details, 'beforeChars'),
+    afterChars: sum(details, 'afterChars'),
+    beforeTokens: sum(details, 'beforeTokens'),
+    afterTokens: sum(details, 'afterTokens'),
+  }
+  const rows = [
     row({
-      feature: '不动已发内容',
-      metric: '会被内置裁剪器改写的结果数',
-      before: wouldPrune.length,
-      after: stillPrunable.length,
-      unit: '条',
-      kind: 'measured',
-      note: `阈值 ${prunerThreshold} 字符（head 4096 + tail 1024）；本插件在发送前就把每一条（含 read）裁到线内`,
+      feature: 'JSON 压缩',
+      metric: `工具结果语料（${total.count} 条，${total.compressed} 条被压缩）`,
+      before: total.beforeChars,
+      after: total.afterChars,
+      unit: 'chars',
+      note: `估算 token ${total.beforeTokens} → ${total.afterTokens}（省 ${total.beforeTokens - total.afterTokens}）`,
+    }),
+    row({
+      feature: 'JSON 压缩',
+      metric: `估算 token（宿主口径，每块 +4）`,
+      before: total.beforeTokens,
+      after: total.afterTokens,
+      unit: 'token',
+      note: 'CHARS_PER_TOKEN=4，与 dsh-token-meter 一致',
+    }),
+    row({
+      feature: 'JSON 压缩',
+      metric: `整块 JSON 子集（${whole.length} 条，含已压缩/过短/已 minified）`,
+      before: sum(whole, 'beforeChars'),
+      after: sum(whole, 'afterChars'),
+      unit: 'chars',
+      note: '过短（<256）或已 minified 的结果原样保留；非整块文本 0 改动',
+    }),
+    row({
+      feature: 'JSON 压缩',
+      metric: '安全边界：非整块文本 / 代码 / 嵌入 JSON 片段',
+      before: sum(details.filter((item) => !item.category.startsWith('whole-json')), 'beforeChars'),
+      after: sum(details.filter((item) => !item.category.startsWith('whole-json')), 'afterChars'),
+      unit: 'chars',
+      note: '逐条校验原样返回；不扩展到嵌入片段（read 返回的是文件原文，改片段会篡改内容）',
     }),
   ]
+  return { rows, details, summary: total }
 }
 
-/**
- * 失败重放（实测）。
- *
- * @returns {object[]} 行。
- */
-function benchRetry() {
-  /** @type {Array<{name: string, args: object, error: string}>} */
-  const cases = [
+// ---------------------------------------------------------------------------
+// 并行纪律 / 纠偏
+// ---------------------------------------------------------------------------
+function benchParallel() {
+  const pattern = new CallPattern()
+  let hits = 0
+  for (const session of ['s1', 's2']) {
+    for (const step of [1, 2, 3]) pattern.note(session, { turn: 1, step, name: 'read', arguments: '{}' })
+    if (pattern.streak(session, () => true) !== undefined) {
+      pattern.ack(session)
+      hits += 1
+    }
+  }
+  pattern.note('s3', { turn: 1, step: 1, name: 'read', arguments: '{}' })
+  pattern.note('s3', { turn: 1, step: 1, name: 'grep', arguments: '{}' })
+  const batchHit = pattern.streak('s3', () => true)
+  assert.equal(batchHit, undefined, '已在批量的一步不能触发单发纠偏')
+
+  const parallelTokens = estimateTextTokens(PARALLEL_SECTION.length)
+  const reminderTokens = estimateTextTokens(batchingReminder(3, 'read').length)
+  const contextTokens = estimateTextTokens(ASSUMPTIONS.contextCharsPerRequest)
+  const { requests, merges } = ASSUMPTIONS.parallelScenario
+  const gross = merges * contextTokens
+  const cost = requests * parallelTokens
+  const net = gross - cost
+  const breakEvenMerges = Math.ceil(cost / contextTokens)
+  const rows = [
+    row({
+      feature: '并行纠偏',
+      metric: '命中模拟（2 会话各 3 步单发 + 1 个 2 调用批量步骤）',
+      before: 0,
+      after: hits,
+      unit: '次',
+      kind: 'measured',
+      note: `命中 ${hits} 次；每会话最多 1 次；批量步骤不误伤`,
+    }),
+    row({
+      feature: '并行纪律',
+      metric: '常驻提示词/轮',
+      before: 0,
+      after: PARALLEL_SECTION.length,
+      unit: 'chars',
+      kind: 'measured',
+      note: `≈ ${parallelTokens} token/轮；开关关闭时为 0`,
+    }),
+    row({
+      feature: '并行纠偏',
+      metric: '提醒成本/次命中',
+      before: 0,
+      after: batchingReminder(3, 'read').length,
+      unit: 'chars',
+      kind: 'measured',
+      note: `≈ ${reminderTokens} token/次；提醒作为 user 消息进入历史，后续请求会继续重发，此处只计首次插入成本（留存成本未含在下方净收益）`,
+    }),
+    row({
+      feature: '并行工具调用',
+      metric: `净收益（${requests} 请求、${merges} 次合并，不含纠偏提醒留存）`,
+      before: gross,
+      after: cost,
+      unit: 'token',
+      kind: 'computed',
+      note: `假设上下文 ${ASSUMPTIONS.contextCharsPerRequest} 字符/轮（≈${contextTokens} token），一次合并省 N-1 次重发；保本合并数 ≈ ${breakEvenMerges} 次/${requests} 请求；不含纠偏提醒留存（每条≈${reminderTokens} token×后续请求数）`,
+    }),
+  ]
+  return { rows, details: { hits, batchHit: batchHit ?? null, parallelTokens, reminderTokens, contextTokens, breakEvenMerges } }
+}
+
+// ---------------------------------------------------------------------------
+// 失败重放
+// ---------------------------------------------------------------------------
+function retryFixtures() {
+  return [
     {
       name: 'edit',
       args: {
-        path: '/Users/me/project/src/components/VeryLongComponentName.tsx',
-        old_string: '  const [state, setState] = useState<Record<string, unknown>>({})\n'.repeat(6),
-        new_string: '  const [state, setState] = useState<Record<string, unknown>>(initial)\n'.repeat(6),
+        path: '/Users/dev/project/src/components/VeryLongComponentName.tsx',
+        old_string: '  const [state, setState] = useState<Record<string, unknown>>({})\n'.repeat(16),
+        new_string: '  const [state, setState] = useState<Record<string, unknown>>(initial)\n'.repeat(16),
         replace_all: false,
       },
+      patch: { expected_replacements: 1 },
       error: 'invalid arguments: missing required property "expected_replacements"',
     },
     {
-      name: 'bash',
+      name: 'write',
       args: {
-        command: `node --test ${Array.from({ length: 12 }, (_, i) => `test/mod-${i}.test.js`).join(' ')}`,
-        cwd: '/Users/me/project',
-        timeoutMs: 600000,
-        description: 'run the whole suite once more',
+        path: '/Users/dev/project/docs/architecture.md',
+        content: Array.from({ length: 34 }, (_, index) => `## Section ${index}\n\nDetailed architecture notes for module ${index} with enough text to be realistic.\n`).join('\n'),
       },
-      error: 'invalid arguments: "timeoutMs" must be a number',
+      patch: { path: '/Users/dev/project/docs/architecture-v2.md' },
+      error: 'invalid arguments: "path" must be a non-empty string',
     },
     {
       name: 'workflow',
       args: {
         meta: { name: 'audit', description: 'audit every module', phases: [{ title: 'scan' }, { title: 'fix' }] },
-        script: `const out = []\n${Array.from({ length: 40 }, (_, i) => `out.push(await agent("check module ${i}"))`).join('\n')}\nreturn out`,
+        script: `const out = []\n${Array.from({ length: 46 }, (_, index) => `out.push(await agent("check module ${index}"))`).join('\n')}\nreturn out`,
       },
+      patch: { meta: { phases: ['scan', 'fix'] } },
       error: 'invalid arguments: "meta.phases" is not a declared property (additionalProperties: false)',
     },
-  ]
-  const rows = []
-  for (const item of cases) {
-    const full = JSON.stringify(item.args).length
-    const patch = JSON.stringify(pickPatch(item)).length
-    const hint = retryHint(item.name, item.error).length
-    rows.push(
-      row({
-        feature: '失败重放',
-        metric: `重发 vs 补丁（${item.name}）`,
-        // 全量重发 = 重新吐一遍全部参数；补丁 = 只吐变动字段。两边都加上那行提示（它挂在失败结果上）。
-        before: full + hint,
-        after: patch + hint,
-        unit: 'chars',
-        kind: 'measured',
-        note: `补丁：${Object.keys(pickPatch(item)).join(', ')}`,
-      }),
-    )
-  }
-  return rows
-}
-
-/**
- * 从一条失败用例里挑出"模型真正要改的那几个字段"。
- *
- * @param {{name: string, args: object}} item - 用例。
- * @returns {object} 补丁。
- */
-function pickPatch(item) {
-  if (item.name === 'edit') return { expected_replacements: 1 }
-  if (item.name === 'bash') return { timeoutMs: 600000 }
-  return { meta: { phases: ['scan', 'fix'] } }
-}
-
-/**
- * 复读抑制。
- *
- * 判定灵敏度是**实测**（第几条碎片会触发），省钱是**推算**（每条碎片各占一轮请求）。
- *
- * @returns {object[]} 行。
- */
-function benchRepeat() {
-  const tracker = new RepeatTracker()
-  const fillers = ['好。', '好', 'Let me do it.', 'Let me do it']
-  for (const text of fillers) tracker.observe('bench', { text, hasToolCall: false })
-  const run = tracker.runOf('bench')
-  const reminder = repeatReminder(2)
-
-  const contextChars = 120_000 // 与并行那一节同一个假设
-  const fillerTurns = 10 // 假设：不拦的话模型会连着空转 10 轮（用户描述的正是这种状态）
-  return [
-    row({
-      feature: '复读抑制',
-      metric: '判定灵敏度',
-      before: 0,
-      after: run,
-      unit: '条碎片触发',
-      kind: 'measured',
-      note: `默认阈值 2、硬线 4；带工具调用的回合一律清零`,
-    }),
-    row({
-      feature: '复读抑制',
-      metric: `拦下 ${fillerTurns - 1} 轮空转省下的重发`,
-      before: contextChars * fillerTurns,
-      after: contextChars + reminder.length,
-      unit: 'chars',
-      kind: 'computed',
-      note: `假设：不拦则空转 ${fillerTurns} 轮、每轮重发 ${contextChars} 字符；拦下后只插一条 ${reminder.length} 字符的提醒`,
-    }),
-  ]
-}
-
-/**
- * 纪律段落的常驻成本（实测：字符数）。
- *
- * @returns {object[]} 行。
- */
-function benchSections() {
-  return [
-    row({ feature: '纪律段落成本', metric: '并行纪律', before: 0, after: PARALLEL_SECTION.length, unit: 'chars', kind: 'measured', note: `≈ ${tokens(PARALLEL_SECTION.length)} token/轮` }),
-    row({ feature: '纪律段落成本', metric: '失败重放说明', before: 0, after: RETRY_SECTION.length, unit: 'chars', kind: 'measured', note: `≈ ${tokens(RETRY_SECTION.length)} token/轮` }),
-    row({ feature: '纪律段落成本', metric: '按需加载说明', before: 0, after: LAZY_SECTION.length, unit: 'chars', kind: 'measured', note: `≈ ${tokens(LAZY_SECTION.length)} token/轮；仅在该开关打开时出现` }),
-  ]
-}
-
-/**
- * 本插件自己那两个工具的常驻成本（实测）。
- *
- * @returns {object[]} 行。
- */
-function benchOwnSchemas() {
-  const retry = retryTool({ execute: async () => ({}) })
-  const load = loadTool({ execute: async () => ({}) })
-  // 只有 name / description / parameters 会进模型上下文（供应商只收 input_schema），
-  // 输出 schema 是宿主内部用的，不计入常驻成本。
-  const size = (tool) => tool.name.length + tool.description.length + JSON.stringify(tool.parameters).length + 32
-  return [
-    row({ feature: '工具 schema 成本', metric: 'retry_tool 常驻', before: 0, after: size(retry), unit: 'chars', kind: 'measured', note: `≈ ${tokens(size(retry))} token/轮；关掉开关即为 0` }),
-    row({ feature: '工具 schema 成本', metric: 'load_tools 常驻', before: 0, after: size(load), unit: 'chars', kind: 'measured', note: `≈ ${tokens(size(load))} token/轮；关掉开关即为 0` }),
-  ]
-}
-
-/**
- * 按需加载（实测：给定工具集的 schema 体积）。
- *
- * @returns {object[]} 行。
- */
-function benchLazy() {
-  // 素材：真实形状的工具集（名字与描述取自本机这一版运行时的工具目录）。
-  const catalog = [
-    ['read', 'Read a file from the workspace with optional offset and limit.', { type: 'object', properties: { path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['path'], additionalProperties: false }],
-    ['write', 'Write a file, replacing it entirely.', { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false }],
-    ['edit', 'Replace an exact string inside one file.', { type: 'object', properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['path', 'old_string', 'new_string'], additionalProperties: false }],
-    ['glob', 'Find files by glob pattern.', { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } }, required: ['pattern'], additionalProperties: false }],
-    ['grep', 'Search file contents with a regular expression.', { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' }, include: { type: 'string' } }, required: ['pattern'], additionalProperties: false }],
-    ['bash', 'Execute a bash command and return combined stdout and stderr.', { type: 'object', properties: { command: { type: 'string' }, cwd: { type: 'string' }, timeoutMs: { type: 'number' }, description: { type: 'string' } }, required: ['command'], additionalProperties: false }],
-    ['todo_write', 'Record and update a task list for multi-step work.', { type: 'object', properties: { todos: { type: 'array', items: { type: 'object', properties: { content: { type: 'string' }, status: { type: 'string' } } } } }, required: ['todos'], additionalProperties: false }],
-    ['ask_user_question', 'Ask the user a concise question when a choice or missing information blocks progress.', { type: 'object', properties: { questions: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, question: { type: 'string' }, options: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' } } } } } } } }, required: ['questions'], additionalProperties: false }],
-    ['subagent', 'Delegate a self-contained task to a subagent that works in its own context.', { type: 'object', properties: { description: { type: 'string' }, prompt: { type: 'string' }, run_in_background: { type: 'boolean' } }, required: ['description', 'prompt'], additionalProperties: false }],
-    ['workflow', 'Run a JavaScript workflow script that orchestrates subagents at scale.', { type: 'object', properties: { script: { type: 'string' }, meta: { type: 'object', properties: {}, additionalProperties: true }, args: { type: 'object', properties: {}, additionalProperties: true }, run_in_background: { type: 'boolean' } }, required: ['script', 'meta'], additionalProperties: false }],
-    ['create_goal', 'Create a persisted goal that keeps this session working across continuation rounds.', { type: 'object', properties: { objective: { type: 'string' }, max_goal_rounds: { type: 'number' } }, required: ['objective'], additionalProperties: false }],
-    ['present', 'Declare existing files as final deliverables for the user.', { type: 'object', properties: { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, description: { type: 'string' } } } } }, required: ['files'], additionalProperties: false }],
-    ['univer', 'Univer Office single entry point.', { type: 'object', properties: { op: { type: 'string' }, file: { type: 'string' }, unitId: { type: 'string' }, worktreeId: { type: 'string' }, output: { type: 'string' }, source: { type: 'string' }, code: { type: 'string' }, codeFile: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, action: { type: 'string' }, range: { type: 'string' }, pages: { type: 'array', items: { type: 'number' } }, scale: { type: 'number' }, queries: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, unit: { type: 'string' }, docType: { type: 'string' }, mode: { type: 'string' }, page: { type: 'number' }, elementIds: { type: 'array', items: { type: 'string' } }, region: { type: 'object', properties: {}, additionalProperties: true }, padding: { type: 'number' }, sheetName: { type: 'string' }, contactSheet: { type: 'boolean' }, tileRows: { type: 'number' }, tileColumns: { type: 'number' }, registries: { type: 'array', items: { type: 'string' } }, handle: { type: 'string' }, handles: { type: 'array', items: { type: 'string' } }, ops: { type: 'array', items: { type: 'object', properties: {}, additionalProperties: true } }, force: { type: 'boolean' }, stopOnError: { type: 'boolean' } }, required: ['op'], additionalProperties: false }],
-  ]
-  const schemas = catalog.map(([name, description, parameters]) => ({ name, description, parameters }))
-  const size = (list) => list.reduce((sum, schema) => sum + schema.name.length + JSON.stringify(schema.parameters).length + schema.description.length + 32, 0)
-  const { visible, hidden } = splitSchemas(schemas, { core: DEFAULT_CORE, unlocked: new Set() })
-  const index = toolIndex(hidden)
-  const rows = [
-    row({
-      feature: '按需加载',
-      metric: `每个请求的工具 schema（${schemas.length} 个工具）`,
-      before: size(schemas),
-      after: size(visible) + index.length,
-      unit: 'chars',
-      kind: 'measured',
-      note: `隐藏 ${hidden.length} 个，改用一个 ${index.length} 字符的索引；索引只在调用 list 时进上下文。平均 ${Math.round(size(schemas) / schemas.length)} 字符/工具，按自己那张表线性放大即可；面板里的 optimizations.toolSchemaChars 是这台机器上的真实值`,
-    }),
-    row({
-      feature: '按需加载',
-      metric: '每轮固定省下的 token',
-      before: tokens(size(schemas)),
-      after: tokens(size(visible)),
-      unit: 'token',
-      kind: 'measured',
-      note: `净省 ≈ ${tokens(size(schemas) - size(visible))} token/轮（13 个真实形状的工具；索引本身不进每轮请求，只在 list 时产生）`,
-    }),
-  ]
-  return rows
-}
-
-/**
- * 并行工具调用（推算）。
- *
- * 宿主本来就并发执行同一组调用（上限 10）；缺的只是让模型把独立调用放进一条消息。
- * 合并 N 轮省下的是 **N-1 次完整上下文重发**。
- *
- * @returns {object[]} 行。
- */
-function benchParallel() {
-  const contextChars = 120_000 // 假设：一次请求的上下文约 12 万字符（≈3 万 token）
-  /** @type {object[]} */
-  const rows = []
-  for (const count of [3, 5, 8]) {
-    rows.push(
-      row({
-        feature: '并行工具调用',
-        metric: `${count} 个独立调用：串行 vs 一条消息`,
-        before: contextChars * (count - 1),
-        after: 0,
-        unit: 'chars',
-        kind: 'computed',
-        note: `假设每轮上下文 ${contextChars} 字符；串行 ${count} 轮 → 一条消息 1 轮，省掉 ${count - 1} 次重发`,
-      }),
-    )
-  }
-  return rows
-}
-
-/**
- * 提前自动压缩（推算，边界实测）。
- *
- * @returns {object[]} 行。
- */
-function benchAutoCompact() {
-  const host = hostThreshold({ contextWindow: 1_000_000, maxTokens: 256_000 })
-  const line = 300_000
-  const rounds = 20
-  // 压缩后保留的尾巴：宿主按 messageBudget(1e6-256e3) × retainRatio(0.16) 留 ≈ 119k。
-  const retained = Math.floor((1_000_000 - 256_000) * 0.16)
-  // 不提前压：会话从自定线一路涨到宿主线，平均每轮 ≈ 两条线的中点。
-  const withoutAvg = Math.round((line + host) / 2)
-  // 提前压：压回 retained，再慢慢涨回自定线，平均 ≈ (retained + line) / 2。
-  const withAvg = Math.round((retained + line) / 2)
-  return [
-    row({
-      feature: '提前自动压缩',
-      metric: '宿主的自动压缩线（复算，仅参考）',
-      before: host,
-      after: host,
-      unit: 'token',
-      kind: 'measured',
-      note: 'min(1e6 × 0.8, 1e6 − 256e3 − 65536) = 678,464（用户说的"约 67.8 万"是准的）',
-    }),
-    row({
-      feature: '提前自动压缩',
-      metric: `同 ${rounds} 轮里的输入 token`,
-      before: withoutAvg * rounds,
-      after: withAvg * rounds,
-      unit: 'token',
-      kind: 'computed',
-      note: `不提前压：从 ${line} 涨到 ${host}，均值 ≈ ${withoutAvg}/轮；提前压：压回 ${retained} 再涨回 ${line}，均值 ≈ ${withAvg}/轮`,
-    }),
-  ]
-}
-
-// ---------------------------------------------------------------------------
-// 输出
-// ---------------------------------------------------------------------------
-
-/**
- * 主流程。
- *
- * @returns {object} 报告。
- */
-function main() {
-  const cap = benchResultCap()
-  const rows = [
-    ...benchResultCap2(cap.rows),
-    ...benchCacheSafe(cap.detail),
-    ...benchParallel(),
-    ...benchSections(),
-    ...benchOwnSchemas(),
-    ...benchRetry(),
-    ...benchRepeat(),
-    ...benchLazy(),
-    ...benchAutoCompact(),
-  ]
-  const report = {
-    generatedAt: new Date().toISOString(),
-    runtime: { node: process.version, pluginRoot: ROOT },
-    constants: { CHARS_PER_TOKEN, BLOCK_OVERHEAD, capChars: DEFAULT_CAP_CHARS },
-    assumptions: {
-      parallelContextChars: 120_000,
-      autoCompactLine: 300_000,
-      autoCompactHostLine: hostThreshold({ contextWindow: 1_000_000, maxTokens: 256_000 }),
-      autoCompactPerRoundTokens: 150_000,
-      autoCompactRounds: 20,
+    {
+      name: 'bash',
+      args: {
+        command: `node --test ${Array.from({ length: 12 }, (_, index) => `test/mod-${index}.test.js`).join(' ')}`,
+        cwd: '/Users/dev/project',
+        timeoutMs: 600000,
+        description: 'run the whole suite once more',
+      },
+      patch: { timeoutMs: 600000 },
+      error: 'invalid arguments: "timeoutMs" must be a number',
     },
-    rows,
-    resultCapDetail: cap.detail,
+    {
+      name: 'read',
+      args: { path: '/Users/dev/project/src/index.ts' },
+      patch: { path: '/Users/dev/project/src/main.ts' },
+      error: 'invalid arguments: "path" must be an absolute path',
+    },
+  ]
+}
+
+function benchRetry() {
+  const definition = retryTool({ execute: async () => ({}) })
+  const schemaChars = toolSchemaChars(definition)
+  const schemaTokens = toolSchemaTokens(definition)
+  const slots = new RetrySlots()
+  const cases = []
+  for (const item of retryFixtures()) {
+    const fullArgsChars = JSON.stringify(item.args).length
+    const retryCallChars = JSON.stringify({ patch: item.patch }).length
+    const hint = retryHint(item.name, item.error)
+    const recorded = slots.record('bench', item.name, item.args, item.error)
+    const fullTokens = estimateTextTokens(fullArgsChars)
+    const retryCallTokens = estimateTextTokens(retryCallChars)
+    const hintTokens = estimateTextTokens(hint.length)
+    const grossSavedTokens = fullTokens - retryCallTokens
+    const netByR = {}
+    for (const remaining of ASSUMPTIONS.retryRemainingRequests) {
+      netByR[String(remaining)] = recorded ? grossSavedTokens - schemaTokens - hintTokens * remaining : 0
+    }
+    const breakEvenRemaining = recorded && hintTokens > 0
+      ? Math.floor((grossSavedTokens - schemaTokens) / hintTokens)
+      : null
+    const adoptionBreakEvenByR = {}
+    for (const remaining of [4, 10]) {
+      adoptionBreakEvenByR[String(remaining)] = recorded && grossSavedTokens > 0
+        ? Math.round(((schemaTokens + hintTokens * remaining) / grossSavedTokens) * 1000) / 10
+        : null
+    }
+    cases.push({
+      name: item.name,
+      recorded,
+      fullArgsChars,
+      retryCallChars,
+      hintChars: hint.length,
+      hintTokens,
+      fullTokens,
+      retryCallTokens,
+      grossSavedTokens,
+      schemaTokens,
+      netByR,
+      breakEvenRemaining,
+      adoptionBreakEvenByR,
+      skippedReason: recorded ? null : fullArgsChars < MIN_RECORDED_ARGS ? 'below-min-args' : 'over-max-args',
+    })
   }
+  const recordedCases = cases.filter((item) => item.recorded)
+  const oldSchemaTokens = estimateTextTokens(ASSUMPTIONS.baseline200.retrySchemaChars)
+  const oldSectionTokens = estimateTextTokens(ASSUMPTIONS.baseline200.retrySectionChars)
+  const oldHintTokens = estimateTextTokens(ASSUMPTIONS.baseline200.retryHintChars)
+  const rows = [
+    row({
+      feature: '常驻成本',
+      metric: '失败重放提示词段/轮（2.0.0 历史 → 当前）',
+      before: ASSUMPTIONS.baseline200.retrySectionChars,
+      after: 0,
+      unit: 'chars',
+      kind: 'assumed',
+      note: `before 为 2.0.0 历史值（无法在本仓库重跑），≈${oldSectionTokens} token/轮；after 为当前实测 0`,
+    }),
+    row({
+      feature: '常驻成本',
+      metric: 'retry_tool schema/轮（失败前；2.0.0 历史 → 当前懒注册）',
+      before: ASSUMPTIONS.baseline200.retrySchemaChars,
+      after: 0,
+      unit: 'chars',
+      kind: 'assumed',
+      note: `before 为 2.0.0 历史值（≈${oldSchemaTokens} token/轮，无法重跑）；after 当前失败前 0，失败后默认 addition-only 路由约 1 步（≈${schemaTokens} token），in-history 路由声明可能因历史引用保留`,
+    }),
+    row({
+      feature: '常驻成本',
+      metric: '2.0.0 历史 → 当前无失败时总常驻成本（并行段 + 重放段 + schema）',
+      before: oldSectionTokens + oldSchemaTokens + estimateTextTokens(PARALLEL_SECTION.length),
+      after: estimateTextTokens(PARALLEL_SECTION.length),
+      unit: 'token',
+      kind: 'computed',
+      note: `before 含 2.0.0 历史值（无法在本仓库重跑）；重放部分约省 ${oldSectionTokens + oldSchemaTokens} token/轮；失败提示从 103 字符压到约 73 字符`,
+    }),
+    row({
+      feature: '常驻成本',
+      metric: '失败提示长度（2.0.0 历史 → 当前）',
+      before: ASSUMPTIONS.baseline200.retryHintChars,
+      after: retryHint('edit', 'invalid arguments: missing required property "expected_replacements"').length,
+      unit: 'chars',
+      kind: 'assumed',
+      note: `before 为 2.0.0 历史值（无法重跑，≈${oldHintTokens} token）；after 当前实测≈${estimateTextTokens(retryHint('edit', 'invalid arguments: missing required property "expected_replacements"').length)} token；提示会随历史被后续请求重发，且只在下一步有效`,
+    }),
+  ]
+  for (const item of cases) {
+    if (!item.recorded) {
+      rows.push(row({
+        feature: '失败重放',
+        metric: `失败 fixture ${item.name}：跳过记录（参数 ${item.fullArgsChars} 字符）`,
+        before: 0,
+        after: 0,
+        unit: 'token',
+        note: `低于 ${MIN_RECORDED_ARGS} 字符下限：一次重放的省量抵不过 schema + 提示残留，不记录不挂提示（采用率/缓存影响未离线量化）`,
+      }))
+      continue
+    }
+    rows.push(row({
+      feature: '失败重放',
+      metric: `失败 fixture ${item.name}：全量重发 vs 补丁（参数字符）`,
+      before: item.fullArgsChars,
+      after: item.retryCallChars,
+      unit: 'chars',
+      note: `二次调用参数省 ${item.fullArgsChars - item.retryCallChars} 字符（≈ ${item.grossSavedTokens} token）；提示 ${item.hintChars} 字符`,
+    }))
+    for (const remaining of [4, 10]) {
+      rows.push(row({
+        feature: '失败重放',
+        metric: `失败 fixture ${item.name}：净收益（R=${remaining} 个后续请求）`,
+        before: item.grossSavedTokens,
+        after: item.schemaTokens + item.hintTokens * remaining,
+        unit: 'token',
+        kind: 'computed',
+        note: `净 = 省下的参数重生成 ${item.grossSavedTokens} − schema ${item.schemaTokens}（1 步） − 提示 ${item.hintTokens}×${remaining}；保本 R≈${item.breakEvenRemaining}；采用率保本≈${item.adoptionBreakEvenByR[String(remaining)]}%（假设采用后才有省量）`,
+      }))
+    }
+  }
+  for (const remaining of [4, 10]) {
+    const gross = recordedCases.reduce((total, item) => total + item.grossSavedTokens, 0)
+    const cost = recordedCases.reduce((total, item) => total + item.schemaTokens + item.hintTokens * remaining, 0)
+    rows.push(row({
+      feature: '失败重放',
+      metric: `可记录 fixture 合计净收益（R=${remaining}）`,
+      before: gross,
+      after: cost,
+      unit: 'token',
+      kind: 'computed',
+      note: `${recordedCases.length} 条可记录 / ${cases.length - recordedCases.length} 条跳过；阈值 ${MIN_RECORDED_ARGS}–${MAX_RECORDED_ARGS} 字符；假设模型 100% 采用重放，采用率/提示缓存未离线量化`,
+    }))
+  }
+  return { rows, cases, schemaChars, schemaTokens, oldSchemaTokens, oldSectionTokens }
+}
+
+// ---------------------------------------------------------------------------
+// 可观测统计：最小宿主模拟（真实加载插件 + 触发事件）
+// ---------------------------------------------------------------------------
+function createBenchHost() {
+  const handlers = new Map()
+  const sections = []
+  const registered = new Map()
+  const extra = new Map()
+  const routes = []
+  const warnings = []
+  const cleanups = []
+  const services = {}
+  const tools = {
+    register(definition) {
+      if (registered.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
+      registered.set(definition.name, definition)
+      return () => registered.delete(definition.name)
+    },
+    get(name) {
+      return registered.get(name) ?? extra.get(name)
+    },
+    async execute() {
+      throw new Error('tools.execute stub is not configured')
+    },
+  }
+  services.tools = tools
+  services.systemPrompt = {
+    section(definition) {
+      sections.push(definition)
+      return () => {
+        const index = sections.indexOf(definition)
+        if (index >= 0) sections.splice(index, 1)
+      }
+    },
+  }
+  services.webServer = {
+    register(route) {
+      routes.push(route)
+      return () => {}
+    },
+  }
+  const ctx = {
+    logger: { warn: (message) => warnings.push(String(message)), info: () => {} },
+    get: (name) => services[name],
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
+    },
+    on(name, handler) {
+      const list = handlers.get(name) ?? []
+      list.push(handler)
+      handlers.set(name, list)
+      return () => {}
+    },
+    inject(deps, callback) {
+      if (!deps.every((dep) => services[dep] !== undefined)) return
+      callback({ ...ctx, get: (name) => services[name] })
+    },
+  }
+  return {
+    ctx,
+    services,
+    tools,
+    extra,
+    registered,
+    routes,
+    warnings,
+    handlers,
+    sections,
+    async waterfall(name, args, fallback) {
+      const list = handlers.get(name) ?? []
+      let index = -1
+      const dispatch = (position) => {
+        if (position <= index) throw new Error('next() called twice')
+        index = position
+        if (position >= list.length) return Promise.resolve(typeof fallback === 'function' ? fallback() : fallback)
+        return Promise.resolve(list[position](...args, () => dispatch(position + 1)))
+      }
+      return dispatch(0)
+    },
+    emit(name, args) {
+      for (const handler of handlers.get(name) ?? []) handler(...args)
+    },
+  }
+}
+
+async function benchObservability() {
+  const host = createBenchHost()
+  const handle = apply(host.ctx, { persist: false })
+  host.extra.set('read', { name: 'read', isConcurrencySafe: () => true })
+  const sessionId = 'bench-session'
+  const call = (turn, step, name) => host.emit('session/event', [{ id: sessionId }, {
+    type: 'tool/call',
+    data: { turn, step, name, arguments: '{}' },
+  }])
+  const stepEnd = (turn, step) => host.emit('session/event', [{ id: sessionId }, {
+    type: 'step/end',
+    data: { turn, step },
+  }])
+
+  // 并行：3 步单发触发一次纠偏；随后一个 3 调用批量步骤被统计。
+  for (const step of [1, 2, 3]) {
+    call(1, step, 'read')
+    stepEnd(1, step)
+  }
+  await host.waterfall(
+    'agent/pre-step',
+    [{ agent: { id: sessionId, session: { id: sessionId } }, turn: 1, step: 4, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  for (const step of [4, 4, 4]) call(1, step, 'read')
+  stepEnd(1, 4)
+
+  // 重放：一次参数失败 → 两次重放（先失败后成功）；成功/失败次数与省下的参数可观测。
+  const agent = {
+    id: 'bench-retry',
+    session: { id: 'bench-retry' },
+    ctx: { get: (name) => (name === 'tools' ? host.tools : undefined) },
+  }
+  const bigArgs = { path: '/repo/src/big.ts', content: 'x'.repeat(2400) }
+  let attempts = 0
+  host.tools.execute = async (input) => {
+    attempts += 1
+    const callId = input.calls[0].id
+    if (attempts === 1) {
+      return {
+        results: [{
+          callId,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'still invalid' }],
+            error: { message: 'invalid arguments: missing required property "path"', info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } },
+          },
+        }],
+        additionalContexts: [],
+        concluded: false,
+      }
+    }
+    return {
+      results: [{ callId, result: { isError: false, content: [{ type: 'text', text: 'OK' }] } }],
+      additionalContexts: [],
+      concluded: false,
+    }
+  }
+  const failure = {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: invalid arguments: missing required property "path"' }],
+    error: { message: 'invalid arguments: missing required property "path"', info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } },
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'write', arguments: bigArgs, callId: 'fail-1', agent }, failure],
+    () => ({ kind: 'accept' }),
+  )
+  host.emit('session/event', [{ id: 'bench-retry' }, { type: 'step/end', data: { turn: 1, step: 1 } }])
+  await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 2, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  const retryDefinition = host.tools.get('retry_tool')
+  assert.ok(retryDefinition !== undefined, 'retry_tool should be registered after failure')
+  await retryDefinition.execute(
+    { patch: { path: '/repo/src/fixed.ts' } },
+    { callId: 'retry-1', agent, signal: new AbortController().signal },
+  )
+  host.emit('session/event', [{ id: 'bench-retry' }, { type: 'step/end', data: { turn: 1, step: 2 } }])
+  await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 3, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  await retryDefinition.execute(
+    { patch: { path: '/repo/src/fixed-2.ts' } },
+    { callId: 'retry-2', agent, signal: new AbortController().signal },
+  )
+  host.emit('session/event', [{ id: 'bench-retry' }, { type: 'step/end', data: { turn: 1, step: 3 } }])
+
+  // JSON：一条成功的整块 JSON 结果被压缩并计入统计。
+  const prettyResult = { code: 0, data: { items: Array.from({ length: 12 }, (_, index) => ({ index, name: `item-${index}` })) } }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'bash', arguments: {}, callId: 'json-1', agent: { id: 'bench-json', session: { id: 'bench-json' } } }, { isError: false, content: [{ type: 'text', text: JSON.stringify(prettyResult, null, 2) }] }],
+    () => ({ kind: 'accept' }),
+  )
+
+  const view = handle.optimize.view()
+  assert.equal(view.batchNudges, 1)
+  assert.equal(view.batchSteps, 1)
+  assert.equal(view.batchCalls, 3)
+  assert.equal(view.batchRoundTripsSaved, 2)
+  assert.equal(view.retrySuccesses, 1)
+  assert.equal(view.retryFailures, 1)
+  assert.equal(view.retrySuccessRate, 50)
+  assert.ok(view.retryCharsSaved > 0)
+  assert.ok(view.jsonCompactions >= 1)
+  assert.ok(view.jsonCharsSaved > 0)
+  assert.equal(view.retryActive, 0)
+  assert.equal(handle.optimize.view().retrySchemaTokens > 100, true)
+
+  const rows = [
+    row({
+      feature: '可观测统计',
+      metric: '模拟会话：并行纠偏命中 / 批量步骤 / 估算省下轮次',
+      before: 0,
+      after: view.batchNudges + view.batchSteps + view.batchRoundTripsSaved,
+      unit: '计数',
+      note: `batchNudges=${view.batchNudges}, batchSteps=${view.batchSteps}, batchCalls=${view.batchCalls}, batchRoundTripsSaved=${view.batchRoundTripsSaved}, toolCalls=${view.toolCalls}`,
+    }),
+    row({
+      feature: '可观测统计',
+      metric: '模拟会话：重放次数 / 成功率 / 省下参数字符',
+      before: 0,
+      after: view.retries,
+      unit: '次',
+      note: `retries=${view.retries}, retrySuccesses=${view.retrySuccesses}, retryFailures=${view.retryFailures}, retrySuccessRate=${view.retrySuccessRate}%, retryCharsSaved=${view.retryCharsSaved}, retryTokensSaved=${view.retryTokensSaved}`,
+    }),
+    row({
+      feature: '可观测统计',
+      metric: '模拟会话：JSON 压缩块数 / 省下字符 / 估算 token',
+      before: 0,
+      after: view.jsonCompactions,
+      unit: '块',
+      note: `jsonCompactions=${view.jsonCompactions}, jsonCharsSaved=${view.jsonCharsSaved}, jsonTokensSaved=${view.jsonTokensSaved}; endpoint GET 暴露同一份 view()`,
+    }),
+  ]
+  return { rows, view: { ...view } }
+}
+
+// ---------------------------------------------------------------------------
+// 报告
+// ---------------------------------------------------------------------------
+export async function buildReport() {
+  const json = benchJson()
+  const parallel = benchParallel()
+  const retry = benchRetry()
+  const observability = await benchObservability()
+  const rows = [...json.rows, ...parallel.rows, ...retry.rows, ...observability.rows]
+  return {
+    meta: {
+      package: pkg.name,
+      version: pkg.version,
+      generatedAt: new Date().toISOString(),
+      node: process.version,
+      corpus: '本插件自身的 package.json / lib 源文件 + 真实形状的合成 JSON/文本（不读用户日志、不访问网络）',
+      note: 'measured = 实测（跑本仓库发布的纯函数/插件）；computed = 带假设的推算（见 assumptions）；assumed = 2.0.0 历史基线值（无法在本仓库重跑）；token 口径同 dsh-token-meter',
+    },
+    assumptions: ASSUMPTIONS,
+    rows,
+    details: {
+      jsonCorpus: json.details,
+      jsonSummary: json.summary,
+      parallel: parallel.details,
+      retry: {
+        schemaChars: retry.schemaChars,
+        schemaTokens: retry.schemaTokens,
+        oldSchemaTokens: retry.oldSchemaTokens,
+        oldSectionTokens: retry.oldSectionTokens,
+        cases: retry.cases,
+      },
+      observability: observability.view,
+    },
+  }
+}
+
+function pct(value) {
+  return `${value}%`
+}
+
+export function markdown(report) {
+  const lines = []
+  lines.push('# dsh-exec-optimizer 测评数据')
+  lines.push('')
+  lines.push(`生成于 ${report.meta.generatedAt}（node ${report.meta.node}，版本 ${report.meta.version}）`)
+  lines.push('')
+  lines.push('> 口径：`measured` 是实测（跑发布代码/插件）；`computed` 是有假设的推算，假设写在文末；`assumed` 是 2.0.0 历史基线值（当前仓库已无旧实现，无法在本仓库重跑）。')
+  lines.push('> token 估算与宿主 `dsh-token-meter` 一致：`CHARS_PER_TOKEN = 4`、每块 `BLOCK_OVERHEAD = 4`。')
+  lines.push('')
+  lines.push('| 项目 | 指标 | 前 | 后 | 省 | 省% | 口径 | 说明 |')
+  lines.push('|---|---|---:|---:|---:|---:|---|---|')
+  for (const item of report.rows) {
+    lines.push(`| ${item.feature} | ${item.metric} | ${item.before} | ${item.after} | ${item.saved} | ${pct(item.savedPct)} | ${item.kind} | ${item.note.replace(/\|/g, '\\|')} |`)
+  }
+  lines.push('')
+  lines.push('### JSON 压缩 · 逐条语料（实测）')
+  lines.push('')
+  lines.push('| 素材 | 工具 | 类别 | 前字符 | 后字符 | 省字符 | 前 token | 后 token | 生效 | 无损校验 |')
+  lines.push('|---|---|---|---:|---:|---:|---:|---:|---|---|')
+  for (const item of report.details.jsonCorpus) {
+    lines.push(`| ${item.name} | ${item.tool} | ${item.category} | ${item.beforeChars} | ${item.afterChars} | ${item.savedChars} | ${item.beforeTokens} | ${item.afterTokens} | ${item.changed ? '是' : '否'} | ${item.lossless ? '通过' : '失败'} |`)
+  }
+  lines.push('')
+  lines.push('### 失败重放 · 逐条 fixture（实测 + 推算）')
+  lines.push('')
+  lines.push('| fixture | 是否记录 | 完整参数 | retry 入参 | 提示(token) | schema(token) | R=4 净收益 | R=10 净收益 | 保本 R | R=4 采用率保本 | R=10 采用率保本 |')
+  lines.push('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+  for (const item of report.details.retry.cases) {
+    lines.push(`| ${item.name} | ${item.recorded ? '是' : `否(${item.skippedReason})`} | ${item.fullArgsChars} | ${item.retryCallChars} | ${item.hintTokens} | ${item.schemaTokens} | ${item.netByR['4'] ?? '-'} | ${item.netByR['10'] ?? '-'} | ${item.breakEvenRemaining ?? '-'} | ${item.adoptionBreakEvenByR?.['4'] ?? '-'}${item.adoptionBreakEvenByR?.['4'] == null ? '' : '%'} | ${item.adoptionBreakEvenByR?.['10'] ?? '-'}${item.adoptionBreakEvenByR?.['10'] == null ? '' : '%'} |`)
+  }
+  lines.push('')
+  lines.push('### 可观测统计 · 模拟会话真实 view()')
+  lines.push('')
+  lines.push('```json')
+  lines.push(JSON.stringify(report.details.observability, null, 2))
+  lines.push('```')
+  lines.push('')
+  lines.push('### 推算用的假设')
+  lines.push('')
+  lines.push('```json')
+  lines.push(JSON.stringify(report.assumptions, null, 2))
+  lines.push('```')
+  lines.push('')
+  return `${lines.join('\n')}\n`
+}
+
+async function main() {
+  const report = await buildReport()
   writeFileSync(join(ROOT, 'bench-report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
   writeFileSync(join(ROOT, 'bench-report.md'), markdown(report), 'utf8')
-  return report
+  console.log(`bench OK: ${report.rows.length} rows; JSON ${report.details.jsonSummary.beforeChars} → ${report.details.jsonSummary.afterChars} chars; wrote bench-report.md/json`)
 }
 
-/**
- * 渲染成 markdown（给 README 与汇报直接用）。
- *
- * @param {object} report - 报告。
- * @returns {string} markdown 文本。
- */
-function markdown(report) {
-  const head = '| 项目 | 指标 | 前 | 后 | 省 | 省% | 口径 | 说明 |\n|---|---|---:|---:|---:|---:|---|---|\n'
-  const body = report.rows
-    .map(
-      (line) =>
-        `| ${line.feature} | ${line.metric.replace(/\|/g, '\\|')} | ${line.before} | ${line.after} | ${line.saved} | ${line.savedPct} | ${line.kind} | ${String(line.note ?? '').replace(/\|/g, '\\|')} |`,
-    )
-    .join('\n')
-  const detail =
-    '\n\n### 结果上限 · 逐条素材（实测）\n\n| 素材 | 走哪个工具 | 原始字符 | 裁剪后 | 全文可回读 |\n|---|---|---:|---:|---|\n' +
-    report.resultCapDetail
-      .map((item) => `| ${item.fixture} | ${item.tool} | ${item.before} | ${item.after} | ${item.lossless ? '是（逐字节一致）' : '未裁剪'} |`)
-      .join('\n')
-  const assumptions =
-    '\n\n### 推算用的假设\n\n```json\n' + JSON.stringify(report.assumptions, null, 2) + '\n```\n' +
-    '\n换算口径：`CHARS_PER_TOKEN = 4`、`BLOCK_OVERHEAD = 4`，与宿主 `dsh-token-meter` 一致。\n'
-  return `# dsh-exec-optimizer 测评数据\n\n生成于 ${report.generatedAt}（node ${report.runtime.node}）\n\n${head}${body}${detail}${assumptions}`
-}
-
-/**
- * 把结果上限那几行原样带出来（只是为了让汇总顺序读起来清楚）。
- *
- * @param {object[]} rows - 结果上限的行。
- * @returns {object[]} 同样的行。
- */
-function benchResultCap2(rows) {
-  return rows
-}
-
-const report = main()
-
-/**
- * 显示宽度：中日韩字符按 2 列算，否则表格会歪。
- *
- * @param {unknown} value - 值。
- * @returns {number} 列数。
- */
-const displayWidth = (value) => {
-  let total = 0
-  for (const char of String(value)) total += /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(char) ? 2 : 1
-  return total
-}
-
-/**
- * 按显示宽度补空格。
- *
- * @param {unknown} value - 值。
- * @param {number} size - 目标列数。
- * @returns {string} 补齐后的字符串。
- */
-const pad = (value, size) => {
-  const text = String(value)
-  return text + ' '.repeat(Math.max(0, size - displayWidth(text)))
-}
-
-const columns = [
-  ['feature', '项目', 16],
-  ['metric', '指标', 42],
-  ['before', '前', 11],
-  ['after', '后', 11],
-  ['saved', '省', 11],
-  ['savedPct', '省%', 7],
-  ['kind', '口径', 9],
-]
-
-console.log('dsh-exec-optimizer 测评台 · 逐项数据\n')
-console.log(columns.map(([, title, size]) => pad(title, size)).join(''))
-console.log('-'.repeat(columns.reduce((sum, [, , size]) => sum + size, 0)))
-for (const line of report.rows) {
-  console.log(columns.map(([key, , size]) => pad(key === 'metric' ? line.metric.slice(0, 40) : line[key], size)).join(''))
-}
-console.log(`\n明细已写入 ${join(ROOT, 'bench-report.json')}`)
+const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+if (invoked) await main()

@@ -5,7 +5,7 @@
  *
  * 1. bundle 形态：只 require 种子模块、无 `import`、按约定注册（违反则整个页面打不开）；
  * 2. 开关协议：读登记表、写开关，任何一步失败都不静默；
- * 3. 面板行为：点图标开、再点关、Esc 关，8 行都画出来；
+ * 3. 面板行为：点图标开、再点关、Esc 关，全部开关行都画出来；
  * 4. 写入失败时开关要翻回去并说话——绝不能"看着开着其实没开"。
  *
  * 用**极简替身**：一个 40 行的 React 替身（useState/useEffect/useRef/useCallback），
@@ -218,6 +218,7 @@ function registryFetch(values, options = {}) {
       status: 200,
       json: async () => ({
         ...values,
+        ...(options.optimizations === undefined ? {} : { optimizations: options.optimizations }),
         switches: Object.keys(values).map((field) => ({
           field,
           label: { zh: `标签-${field}`, en: `label-${field}` },
@@ -275,24 +276,80 @@ test('样式：注入一次就够，重复 apply 不重复插', async () => {
   assert.equal(styles.length, 1)
   assert.match(styles[0].textContent, /\[data-dsh-exo-panel\]/)
   assert.match(styles[0].textContent, /max-height:min\(52vh,420px\)/, '开关多了必须有滚动容器')
-  assert.match(styles[0].textContent, /data-dsh-exo-hint\]\{[^}]*white-space:nowrap/, '提示必须锁成一行，否则八个开关会堆成字墙')
+  assert.match(styles[0].textContent, /data-dsh-exo-hint\]\{[^}]*white-space:nowrap/, '提示必须锁成一行，否则开关会堆成字墙')
+})
+
+test('样式 HMR：已有 style 节点会被更新内容，而不是停在旧样式', async () => {
+  const { exports, styles } = await load()
+  const ctx = { slots: { inject: (_name, fn) => fn(), register: () => {} } }
+  exports.apply(ctx)
+  styles[0].textContent = 'stale-style'
+  exports.apply(ctx)
+  assert.equal(styles.length, 1, '不重复插入节点')
+  assert.match(styles[0].textContent, /\[data-dsh-exo-panel\]/)
+  assert.match(styles[0].textContent, /\[data-dsh-exo-stats\]/)
+})
+
+test('协议：readRegistry 把宿主统计一起读出来，没有统计时为 null', async () => {
+  const stats = { toolCalls: 4, batchSteps: 1, batchRoundTripsSaved: 2, retries: 1, retrySuccesses: 1, retryCharsSaved: 100, jsonCompactions: 2, jsonCharsSaved: 300, jsonTokensSaved: 75 }
+  const { fetchStub } = registryFetch({ parallel: true, retry: true, jsonCompact: false }, { optimizations: stats })
+  const { exports } = await load({ fetch: fetchStub })
+  const read = await exports.readRegistry()
+  assert.deepEqual(read.stats, stats)
+  const plain = registryFetch({ parallel: true })
+  const loaded = await load({ fetch: plain.fetchStub })
+  assert.equal((await loaded.exports.readRegistry()).stats, null)
+})
+
+test('面板：打开后把运行统计画出来（命中/重放/JSON 省量）', async () => {
+  const stats = {
+    batchNudges: 2,
+    batchSteps: 1,
+    batchRoundTripsSaved: 2,
+    retries: 3,
+    retrySuccesses: 2,
+    retryCharsSaved: 4096,
+    jsonCompactions: 4,
+    jsonCharsSaved: 1200,
+    jsonTokensSaved: 300,
+  }
+  const { fetchStub } = registryFetch({ parallel: true, retry: true, jsonCompact: true }, { optimizations: stats })
+  const { React, mount } = miniReact()
+  const loaded = await load({ fetch: fetchStub, react: React })
+  const view = mount(loaded.exports.ExecOptimizerButton)
+  find(view.tree(), (node) => node.props['data-dsh-exo-trigger'] !== undefined).props.onClick()
+  await view.settle()
+  const box = find(view.tree(), (node) => node.props['data-dsh-exo-stats'] !== undefined)
+  assert.ok(box, '打开面板后要有运行统计块')
+  assert.equal(box.type, 'details', '运行统计使用原生折叠容器')
+  assert.equal(box.props.open, undefined, '运行统计默认折叠')
+  const summary = find(box, (node) => node.props['data-dsh-exo-stats-summary'] !== undefined)
+  assert.ok(summary, '折叠标题可见')
+  assert.equal(textOf(summary), '运行统计')
+  assert.ok(find(box, (node) => node.props['data-dsh-exo-stats-body'] !== undefined), '展开区包含统计正文')
+  const text = textOf(box)
+  assert.match(text, /运行统计/)
+  assert.match(text, /并行：提醒 2 次 · 批量 1 步 · 省约 2 轮/)
+  assert.match(text, /重放：3 次 · 成功 2 次 · 省参数 4096 字/)
+  assert.match(text, /JSON：压缩 4 块 · 省 1200 字（≈300 token）/)
+  assert.equal(find(view.tree(), (node) => node.props['data-dsh-exo-stats'] !== undefined), box)
 })
 
 test('协议：readRegistry 读出登记表与值；writeSwitch 发 POST 并回读宿主答案', async () => {
-  const values = { parallel: true, lazyTools: false }
+  const values = { parallel: true, jsonCompact: false }
   const { fetchStub, calls } = registryFetch(values)
   const { exports } = await load({ fetch: fetchStub })
 
   const read = await exports.readRegistry()
   assert.equal(read.items.length, 2)
-  assert.deepEqual(read.values, { parallel: true, lazyTools: false })
+  assert.deepEqual(read.values, { parallel: true, jsonCompact: false })
   assert.equal(calls[0].url, '/dsh-exec-optimizer')
 
-  const written = await exports.writeSwitch('lazyTools', true)
+  const written = await exports.writeSwitch('jsonCompact', true)
   assert.equal(written, true)
   assert.equal(calls[1].init.method, 'POST')
-  assert.deepEqual(JSON.parse(calls[1].init.body), { lazyTools: true })
-  assert.equal(values.lazyTools, true, '宿主那边要被真的改到')
+  assert.deepEqual(JSON.parse(calls[1].init.body), { jsonCompact: true })
+  assert.equal(values.jsonCompact, true, '宿主那边要被真的改到')
 })
 
 test('协议：读/写失败都抛错，交给面板显示（不许静默）', async () => {
@@ -333,7 +390,7 @@ test('协议：超时值是个有限的正数（别写成 0 或 undefined 让请
 
 test('面板：没打开时只有图标，打开后画出全部开关行', async () => {
   // 夹具**就是宿主那张登记表**：面板画几行不再由测试自己说了算，
-  // 宿主加/删一个开关，这里会跟着变（原先手写 8 个 + 断言 8 行，恒真、抓不到增减）。
+  // 宿主加/删一个开关，这里会跟着变（不再手写固定数量，避免恒真断言）。
   const values = Object.fromEntries(SWITCHES.map((item, index) => [item.field, index % 2 === 0]))
   const { fetchStub } = registryFetch(values)
   const { exports } = await load({ fetch: fetchStub })
@@ -358,7 +415,7 @@ test('面板：没打开时只有图标，打开后画出全部开关行', async
   }
   walk(panel)
   assert.equal(rows.length, SWITCHES.length, `宿主发了 ${SWITCHES.length} 个开关，面板就得画 ${SWITCHES.length} 行`)
-  assert.ok(SWITCHES.length >= 7, '开关数量本身也要在合理范围，别被随手删空')
+  assert.ok(SWITCHES.length >= 3, '开关数量本身也要在合理范围，别被随手删空')
   assert.match(textOf(panel), /标签-parallel/)
 })
 

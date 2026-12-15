@@ -1,724 +1,918 @@
 /**
- * 装配层：把六个纯逻辑模块挂到宿主钩子上之后，行为必须**端到端**成立。
+ * 装配层：0.3.0-rc.2 公开契约上的端到端行为。
  *
- * 这里用一个假宿主模拟 Cordis 的两件事：
- *   * `ctx.on(name, handler)` 注册监听；
- *   * `waterfall(name, ...args)` 的 Koa 式语义（最后一个参数是 `next`，最外层返回值权威）。
- *
- * 覆盖的重点不是"函数算得对"（那是各纯逻辑测试的事），而是**挂对了钩子、按开关生效、
- * 失败只降级**这三条装配事实。
+ * 用最小的假宿主模拟 Cordis 的 section/effect/on/waterfall 语义。真正的 DSH
+ * 契约核对由 tools/contract-check.mjs 完成；这里锁定插件自己的决策。
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import test from 'node:test'
 
 import { apply } from '../lib/index.js'
-import { DISCIPLINE_SECTION, LOAD_TOOL, RETRY_TOOL } from '../lib/optimize.js'
+import { DISCIPLINE_SECTION, RETRY_TOOL } from '../lib/optimize.js'
+import { MIN_RECORDED_ARGS } from '../lib/replay.js'
+import { createHost, makeAgent } from './host.js'
 
-/**
- * 建一个假宿主。
- *
- * @param {object} [options] - `{ models, withTools, withPruner, measure }`。
- * @returns {object} 宿主句柄。
- */
-function fakeHost(options = {}) {
-  /** @type {Array<{name: string, order: number, text: Function|string}>} */
-  const sections = []
-  /** @type {Map<string, object>} */
-  const tools = new Map()
-  /** @type {Map<string, Function[]>} */
-  const hooks = new Map()
-  /** @type {object[]} */
-  const executed = []
-  /** @type {string[]} */
-  const warnings = []
-  /** @type {object[]} */
-  const compactions = []
-  /** @type {object} */
-  const counters = { registered: 0, unregistered: 0 }
+const contextMessage = { id: 'ctx-1', role: 'user', content: [{ type: 'text', text: 'ctx' }], source: { kind: 'user' } }
 
-  const services = {
-    systemPrompt: {
-      section(entry) {
-        sections.push(entry)
-        return () => {
-          const index = sections.indexOf(entry)
-          if (index >= 0) sections.splice(index, 1)
-        }
-      },
-    },
-    webServer: { register: () => () => {} },
-    tools: {
-      register(definition) {
-        if (tools.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
-        tools.set(definition.name, definition)
-        counters.registered += 1
-        return () => {
-          tools.delete(definition.name)
-          counters.unregistered += 1
-        }
-      },
-      schemas: () => [
-        ...(options.toolSchemas ?? []),
-        ...[...tools.values()].map((d) => ({ name: d.name, description: d.description, parameters: d.parameters })),
-      ],
-      async execute(exec) {
-        executed.push(exec)
-        return options.executeResult
-          ? options.executeResult(exec)
-          : { isError: false, content: [{ type: 'text', text: `ran ${exec.name}` }] }
-      },
-      // 并行纠偏要问"这个工具声明了 isConcurrencySafe 吗"——正是宿主自己用的判据。
-      get: (name) => (options.batchable ?? []).includes(name) ? { name, isConcurrencySafe: () => true } : { name },
-    },
-    tokenMeter: {
-      measure: () => ({ totalTokens: typeof options.tokens === 'number' ? options.tokens : 0 }),
-    },
-    compaction: {
-      async compactNow(agent, signal) {
-        compactions.push({ agent, signal })
-        return null
-      },
-    },
-    llm: {
-      async resolveModelInfo() {
-        return { context: { contextWindow: options.contextWindow ?? 1_000_000 } }
-      },
-    },
-  }
-  if (options.withPruner !== false) {
-    services.toolResultPruner = { config: { thresholdChars: options.prunerThreshold ?? 8192 } }
-  }
-
-  const ctx = {
-    get: (key) => services[key],
-    effect(fn) {
-      fn()
-      return () => {}
-    },
-    on(name, handler) {
-      const list = hooks.get(name) ?? []
-      list.push(handler)
-      hooks.set(name, list)
-      return () => {
-        const at = list.indexOf(handler)
-        if (at >= 0) list.splice(at, 1)
-      }
-    },
-    logger: { warn: (message) => warnings.push(String(message)), info: () => {} },
-  }
-
-  /**
-   * 跑一条瀑布。
-   *
-   * @param {string} name - 事件名。
-   * @param {unknown[]} args - 除 `next` 之外的参数。
-   * @param {Function} fallback - 链路走到底时的默认返回值。
-   * @returns {Promise<unknown>} 结果。
-   */
-  const waterfall = async (name, args, fallback) => {
-    const list = hooks.get(name) ?? []
-    let furthest = -1
-    const dispatch = async (index) => {
-      if (index <= furthest) throw new Error('next() called twice')
-      furthest = index
-      const handler = list[index]
-      if (handler === undefined) return fallback()
-      return handler(...args, () => dispatch(index + 1))
-    }
-    return dispatch(0)
-  }
-
-  /**
-   * 跑一条 emit。
-   *
-   * @param {string} name - 事件名。
-   * @param {unknown[]} args - 参数。
-   * @returns {void}
-   */
-  const emit = (name, args) => {
-    for (const handler of hooks.get(name) ?? []) {
-      try {
-        handler(...args)
-      } catch (error) {
-        warnings.push(String(error?.message ?? error))
-      }
-    }
-  }
-
-  return { ctx, sections, tools, hooks, executed, warnings, compactions, counters, waterfall, emit, services }
+function textResult(text, extra = {}) {
+  return { isError: false, content: [{ type: 'text', text }], ...extra }
 }
 
-/** 造一条助手消息事件。 */
-const assistantEvent = (text, withToolCall = false) => ({
-  type: 'assistant/message',
-  data: {
-    message: {
-      role: 'assistant',
-      content: withToolCall
-        ? [{ type: 'text', text }, { type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }]
-        : [{ type: 'text', text }],
+function argFailure() {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: invalid arguments: missing required property "path"' }],
+    error: {
+      message: 'invalid arguments: missing required property "path"',
+      info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
     },
-  },
-})
-
-/** 造一个 agent。 */
-const makeAgent = (id = 'session-1') => ({
-  id,
-  session: {
-    id,
-    // 预留输出 256k：这样复算出的宿主压缩线正好是出厂默认的 678,464。
-    requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 256_000 } }),
-  },
-})
-
-/** 造一条成功的文本结果。 */
-const okResult = (text) => ({ isError: false, content: [{ type: 'text', text }], value: undefined })
-
-/** 造一条失败结果。 */
-const errResult = (message) => ({ isError: true, error: { message }, content: [{ type: 'text', text: `Error: ${message}` }] })
-
-/**
- * 在临时 DSH_HOME 下跑一段。
- *
- * @param {Function} fn - 测试体。
- * @returns {Promise<unknown>} 结果。
- */
-async function withTempHome(fn) {
-  const home = await mkdtemp(join(tmpdir(), 'optimizer-opt-'))
-  const previous = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  try {
-    return await fn(home)
-  } finally {
-    if (previous === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previous
-    await rm(home, { recursive: true, force: true })
   }
 }
 
-test('装配：纪律段落与八个开关的登记都在，且没有包住模型调用的钩子', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    assert.ok(host.sections.some((section) => section.name === DISCIPLINE_SECTION))
-    assert.deepEqual(Object.keys(handle.toggles), [
-      'parallel', 'retry', 'resultCap', 'jsonCompact', 'cacheSafe', 'repeatGuard', 'lazyTools', 'autoCompact',
-    ])
-    // 只挂公开契约里这几条；`llm/stream` 那种包模型调用的钩子一个都不许有。
-    assert.deepEqual([...host.hooks.keys()].sort(), [
-      'agent/disposed',
-      'agent/pre-step',
-      'session/event',
-      'system-prompt/assemble',
-      'tools/post-execute',
-    ])
-    assert.equal(host.hooks.has('llm/stream'), false)
-  })
+/** 超过记账下限的参数；重放功能只对这么大的失败生效（见 lib/replay.js）。 */
+function largeArgs(extra = {}) {
+  return { ...extra, blob: 'x'.repeat(MIN_RECORDED_ARGS) }
+}
+
+/** 给假 agent 挂上 agent.ctx 作用域（真实 DSH Agent 必有）；非规范宿主测试单独构造无 ctx 的 agent。 */
+function scopedAgent(host, id = 'sess-test') {
+  const agent = makeAgent(id)
+  agent.ctx = { get: (name) => (name === 'tools' ? host.tools : undefined) }
+  return agent
+}
+
+test('只注册 0.3.0-rc.2 可用的钩子与三个开关，不再注册失效特性', () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  assert.deepEqual(Object.keys(handle.toggles).sort(), ['jsonCompact', 'parallel', 'retry'])
+  assert.ok(host.handlers.has('tools/post-execute'))
+  assert.ok(host.handlers.has('session/event'))
+  assert.ok(host.handlers.has('agent/pre-step'))
+  assert.ok(host.handlers.has('agent/disposed'))
+  assert.equal(host.handlers.has('system-prompt/assemble'), false)
+  assert.equal(host.handlers.has('agent/request'), false)
+  assert.deepEqual([...host.registered.keys()], [], 'retry_tool 平时不注册（按需才占 schema）')
+  assert.equal(host.sections.length, 1)
+  assert.equal(host.sections[0].name, DISCIPLINE_SECTION)
 })
 
-test('纪律段落：三个开关决定内容，全关时是空串（不占 token）', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const section = host.sections.find((entry) => entry.name === DISCIPLINE_SECTION)
-    assert.match(section.text(), /Tool batching/)
-    assert.match(section.text(), /retry_tool/, 'retry 默认开，重放说明必须在')
-    assert.equal(/Tool disclosure/.test(section.text()), false, 'lazyTools 默认关，说明不该出现')
-    handle.toggles.parallel.set(false)
-    handle.toggles.retry.set(false)
-    assert.equal(section.text(), '')
-    handle.toggles.lazyTools.set(true)
-    assert.match(section.text(), /Tool disclosure/)
-  })
+test('纪律段落只有并行纪律；全关时为空的零成本串（重放不再常驻提示段）', () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const text = () => host.sections[0].text()
+  assert.match(text(), /Tool batching/)
+  assert.doesNotMatch(text(), /Cheap retry/)
+  handle.toggles.parallel.set(false)
+  assert.equal(text(), '')
+  handle.toggles.retry.set(true)
+  assert.equal(text(), '', 'retry 开关不改变系统提示词段落')
 })
 
-test('工具注册：开关决定在不在注册表里，关掉立刻摘下来', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    assert.ok(host.tools.has(RETRY_TOOL), 'retry 默认开')
-    assert.equal(host.tools.has(LOAD_TOOL), false, 'lazyTools 默认关')
-    handle.toggles.lazyTools.set(true)
-    assert.ok(host.tools.has(LOAD_TOOL), '打开后必须挂上')
-    handle.toggles.retry.set(false)
-    assert.equal(host.tools.has(RETRY_TOOL), false, '关掉必须摘下（下一轮就少一份 schema）')
-    assert.equal(host.counters.unregistered >= 1, true)
-  })
+test('post-execute 成功路径：JSON 压缩保留 downstream 的 additionalContexts 与其它字段', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const pad = 'x'.repeat(400)
+  const downstream = {
+    kind: 'accept',
+    content: [{ type: 'text', text: `{\n  "a": 1,\n  "b": [1, 2],\n  "pad": "${pad}"\n}` }],
+    additionalContexts: [contextMessage],
+    marker: 'keep-me',
+  }
+  host.addHandler('tools/post-execute', async () => downstream)
+  const exec = { name: 'read', arguments: {}, agent: scopedAgent(host), callId: 'c-json' }
+  const decision = await host.waterfall(
+    'tools/post-execute',
+    [exec, textResult('raw')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.kind, 'accept')
+  assert.equal(decision.marker, 'keep-me')
+  assert.deepEqual(decision.additionalContexts, [contextMessage])
+  assert.equal(decision.content[0].text, `{"a":1,"b":[1,2],"pad":"${pad}"}`)
+  assert.equal(handle.optimize.stats.jsonCompactions, 1)
+  assert.ok(handle.optimize.stats.jsonCharsSaved > 0)
+  const view = handle.optimize.view()
+  assert.ok(view.jsonTokensSaved > 0)
+  assert.ok(view.retrySchemaTokens > 100)
+  assert.ok(view.retrySchemaChars > 300)
+  assert.equal(view.grossEstimatedTokensSaved, view.jsonTokensSaved + view.retryTokensSaved)
+  assert.equal(view.retrySkipped, 0)
 })
 
-test('工具定义：注册所需的形状齐全（output.render 是函数、参数是合法 JSON）', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.lazyTools.set(true)
-    for (const name of [RETRY_TOOL, LOAD_TOOL]) {
-      const tool = host.tools.get(name)
-      assert.equal(typeof tool.output.render, 'function')
-      assert.equal(typeof tool.execute, 'function')
-      assert.equal(tool.parameters.type, 'object')
-      assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), tool.parameters, '参数必须是可无损 JSON 化的')
-      assert.deepEqual(JSON.parse(JSON.stringify(tool.output.schema)), tool.output.schema)
-      assert.ok(Array.isArray(tool.output.render({}, { text: 'hi' })))
+test('失败提示：只对 2KB–4KB 的可合并参数记账并挂提示；太小与超 4KB 都不挂', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  const small = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: { path: 'a' }, callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(small.kind, 'accept')
+  assert.equal(small.content, undefined, '参数太小：净收益为负，不记也不挂提示')
+  assert.equal(host.tools.get(RETRY_TOOL), undefined)
+
+  const medium = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c-medium', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.match(medium.content[0].text, /retry_tool/)
+  assert.match(medium.content[0].text, /"path"/)
+  assert.ok(host.tools.get(RETRY_TOOL) !== undefined, '记录后下一步按需注册')
+
+  const bigArgs = { path: 'a', padding: 'x'.repeat(5000) }
+  const big = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: bigArgs, callId: 'c2', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(big.content, undefined, '没有记录时不应改写 downstream 决策')
+  assert.equal(big.kind, 'accept')
+})
+
+test('retry_tool 使用 0.3.0-rc.2 的批量 execute 形状，并把内层 additionalContexts 带出来', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  let captured
+  host.tools.execute = async (input) => {
+    captured = input
+    const callId = input.calls[0].id
+    return {
+      results: [{
+        callId,
+        result: { isError: false, content: [{ type: 'text', text: 'RESTORED' }] },
+      }],
+      additionalContexts: [contextMessage],
+      concluded: false,
     }
-  })
+  }
+
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'old', limit: 10 }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  const signal = new AbortController().signal
+  const replayed = await definition.execute(
+    { patch: { path: 'new' } },
+    { callId: 'outer-1', agent, signal },
+  )
+  assert.equal(replayed.ok, true)
+  assert.match(replayed.replay, /RESTORED/)
+  assert.ok(Array.isArray(captured.calls))
+  assert.equal(captured.calls.length, 1)
+  assert.equal(captured.calls[0].type, 'tool-call')
+  assert.equal(captured.calls[0].name, 'read')
+  assert.equal(captured.calls[0].arguments, JSON.stringify(largeArgs({ path: 'new', limit: 10 })))
+  assert.equal(captured.agent, agent)
+  assert.equal(captured.signal, signal)
+
+  const outer = await host.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'outer-1', agent }, textResult(JSON.stringify(replayed))],
+    () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(outer.additionalContexts, [contextMessage])
 })
 
-test('结果上限：长结果在发送前被裁剪，全文落盘，路径写进结果', async () => {
-  await withTempHome(async (home) => {
-    const host = fakeHost()
-    apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-a')
-    const exec = { name: 'bash', callId: 'call-1', arguments: {}, agent }
-    const text = 'Z'.repeat(30000)
-    const decision = await host.waterfall('tools/post-execute', [exec, okResult(text)], () => ({ kind: 'accept' }))
-    assert.equal(decision.kind, 'accept')
-    const out = decision.content[0].text
-    assert.ok(out.length < 9000, '必须裁到上限以内')
-    assert.match(out, /chars omitted by dsh-exec-optimizer/)
-    const path = /Full text: (\S+)/.exec(out)[1]
-    assert.equal(await readFile(path, 'utf8'), text, '盘上必须是完整原文')
-    assert.ok(path.startsWith(join(home, 'exec-optimizer-spill')), '落盘必须在 DSH_HOME 下')
-  })
+test('没有记录时 retry_tool 明确失败且不调用 tools.execute；step 1 会清掉上一轮的失败记录', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  let called = 0
+  host.tools.execute = async () => {
+    called += 1
+    throw new Error('must not be called')
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  assert.ok(definition !== undefined)
+  await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 2, step: 1, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(host.tools.get(RETRY_TOOL), undefined, '新 turn 摘掉 retry_tool，且不再占 schema')
+  const failed = await definition.execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-2', agent, signal: new AbortController().signal },
+  )
+  assert.equal(failed.ok, false)
+  assert.match(failed.replay, /no failed call recorded/)
+  assert.equal(called, 0)
+  assert.ok(handle.toggles.retry.get())
 })
 
-test('结果上限：短结果、别人的 block 决定，一律原样放行', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    apply(host.ctx, { log: false })
-    const agent = makeAgent()
-    const short = await host.waterfall('tools/post-execute', [{ name: 'bash', callId: 'c', agent }, okResult('short')], () => ({ kind: 'accept' }))
-    assert.equal(short.content, undefined, '没超上限就不该返回 content（保持别人的决定）')
+test('批量重放抛错被降级成 ok:false，不向宿主冒泡', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.tools.execute = async () => {
+    throw new Error('boom')
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const failed = await host.tools.get(RETRY_TOOL).execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-3', agent, signal: new AbortController().signal },
+  )
+  assert.equal(failed.ok, false)
+  assert.match(failed.replay, /replay failed: boom/)
+})
 
-    const blocked = await host.waterfall(
-      'tools/post-execute',
-      [{ name: 'bash', callId: 'c', agent }, okResult('Z'.repeat(30000))],
-      () => ({ kind: 'block', feedback: [{ type: 'text', text: 'no' }] }),
+test('并行纠偏：三步单发后插提醒，并保留 downstream 的 startsRequestSeries', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.extraTools.set('read', { name: 'read', isConcurrencySafe: () => true })
+  for (const step of [1, 2, 3]) {
+    host.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 1, step, name: 'read', arguments: '{}' },
+    }])
+  }
+  const existing = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }
+  const decision = await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 4, messages: [existing] }],
+    () => ({ kind: 'enter', messages: [existing], startsRequestSeries: true, extra: 7 }),
+  )
+  assert.equal(decision.kind, 'enter')
+  assert.equal(decision.startsRequestSeries, true)
+  assert.equal(decision.extra, 7)
+  assert.equal(decision.messages.length, 2)
+  assert.equal(decision.messages[0], existing)
+  assert.match(decision.messages[1].content[0].text, /3 steps in a row/)
+  assert.equal(decision.messages[1].source.kind, 'plugin:exec-optimizer')
+  assert.equal(handle.optimize.stats.batchNudges, 1)
+
+  handle.toggles.parallel.set(false)
+  for (const step of [5, 6, 7]) {
+    host.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 2, step, name: 'read', arguments: '{}' },
+    }])
+  }
+  const quiet = await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 2, step: 8, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.deepEqual(quiet.messages, [])
+})
+
+test('agent/disposed 清理本会话状态', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host, 'sess-clean')
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  assert.ok(definition !== undefined)
+  host.emit('agent/disposed', [{ agent }])
+  assert.equal(host.tools.get(RETRY_TOOL), undefined, 'agent 释放时摘掉按需注册的工具')
+  const failed = await definition.execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-4', agent, signal: new AbortController().signal },
+  )
+  assert.equal(failed.ok, false)
+})
+
+test('失败记账只认参数校验失败；枚举错误只点名字段', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  const approval = {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: approval for tool "bash" was denied' }],
+    error: {
+      message: 'approval for tool "bash" was denied',
+      info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+    },
+  }
+  const rejected = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'bash', arguments: {}, callId: 'c-approval', agent }, approval],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(rejected.content, undefined, '非参数失败不改写内容')
+  assert.equal(handle.optimize.retrySlots.size(), 0, '非参数失败不进入重放槽')
+
+  const prefixTrap = {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: invalid arguments: "path" must be a string' }],
+    error: { message: 'invalid arguments: "path" must be a string' },
+  }
+  const trapped = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'bash', arguments: {}, callId: 'c-prefix', agent }, prefixTrap],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(trapped.content, undefined, '只有文本前缀、没有 INVALID_ARGS 的普通错误不挂提示')
+  assert.equal(handle.optimize.retrySlots.size(), 0)
+
+  const enumFailure = {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: invalid arguments: "format" must be one of ["pdf","docx"]' }],
+    error: {
+      message: 'invalid arguments: "format" must be one of ["pdf","docx"]',
+      info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+    },
+  }
+  const hinted = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'export', arguments: largeArgs(), callId: 'c-enum', agent }, enumFailure],
+    () => ({ kind: 'accept' }),
+  )
+  assert.match(hinted.content[0].text, /retry_tool/)
+  const hintLine = hinted.content[0].text.split('\n').find((line) => line.startsWith('[exec-optimizer]'))
+  assert.ok(hintLine !== undefined)
+  assert.match(hintLine, /bad: format$/)
+  assert.doesNotMatch(hintLine, /pdf|docx/)
+  assert.equal(handle.optimize.retrySlots.size(), 1)
+})
+
+test('retry_tool 入参校验：未知键、patch/args 同给、坏 name 都被拒绝且不执行工具', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  let calls = 0
+  host.tools.execute = async () => {
+    calls += 1
+    throw new Error('must not be called')
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c-seed', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  const exec = { callId: 'outer-invalid', agent, signal: new AbortController().signal }
+  for (const args of [
+    undefined,
+    null,
+    'not-an-object',
+    [],
+    { patc: { path: 'x' } },
+    { patch: { path: 'x' }, args: { path: 'y' } },
+    { name: 1 },
+    { patch: 'not-an-object' },
+    { args: [] },
+  ]) {
+    await assert.rejects(
+      () => definition.execute(args, exec),
+      /invalid arguments/,
+      JSON.stringify(args),
     )
-    assert.equal(blocked.kind, 'block', '别人 block 的结果不许被本插件改回去')
-
-    const replaced = await host.waterfall(
-      'tools/post-execute',
-      [{ name: 'bash', callId: 'c', agent }, okResult('Z'.repeat(30000))],
-      () => ({ kind: 'accept', value: { replaced: true } }),
-    )
-    assert.deepEqual(replaced.value, { replaced: true }, '别人换了 value 时不许动 content（会和 value 打架）')
-  })
+  }
+  assert.equal(calls, 0)
 })
 
-test('结果上限：read 只在 cacheSafe 打开时一起裁（否则内置裁剪器仍有活干）', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ prunerThreshold: 8192 })
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent()
-    const long = 'Z'.repeat(30000)
-
-    const withSafe = await host.waterfall('tools/post-execute', [{ name: 'read', callId: 'c', agent }, okResult(long)], () => ({ kind: 'accept' }))
-    assert.ok(withSafe.content, 'cacheSafe 默认开 → read 也必须裁到线内，否则裁剪器还会改写已发内容')
-
-    handle.toggles.cacheSafe.set(false)
-    const withoutSafe = await host.waterfall('tools/post-execute', [{ name: 'read', callId: 'c2', agent }, okResult(long)], () => ({ kind: 'accept' }))
-    assert.equal(withoutSafe.content, undefined, 'cacheSafe 关掉 → read 保持宿主原样')
+test('并行纠偏：参数超过 4KB 记录上限时不再被当成 {} 而误判可并行', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.extraTools.set('maybe', {
+    name: 'maybe',
+    isConcurrencySafe: (args) => args?.safe !== false,
   })
+  const argumentsText = JSON.stringify({ safe: false, padding: 'x'.repeat(5000) })
+  for (const step of [1, 2, 3]) {
+    host.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 1, step, name: 'maybe', arguments: argumentsText },
+    }])
+  }
+  const decision = await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 4, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.deepEqual(decision.messages, [])
 })
 
-test('结果上限：cacheSafe 把上限压到内置裁剪器阈值以内（让它无事可做）', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ prunerThreshold: 4096 })
-    const handle = apply(host.ctx, { log: false })
-    assert.equal(handle.optimize.view().effectiveCap, 4096, '取两边的较小值')
-    handle.toggles.cacheSafe.set(false)
-    assert.equal(handle.optimize.view().effectiveCap, 8192, '关掉后回到用户设的上限')
-    assert.equal(handle.optimize.view().prunerThreshold, 4096)
-  })
+test('重放转发内层 concludesTurn，并把当前 toolStep 传给嵌套批量执行', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host, 'sess-conclude')
+  let captured
+  host.tools.execute = async (input) => {
+    captured = input
+    const callId = input.calls[0].id
+    return {
+      results: [{
+        callId,
+        result: { isError: false, content: [{ type: 'text', text: 'DONE' }], concludesTurn: true },
+      }],
+      additionalContexts: [],
+      concluded: true,
+    }
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c-conclude', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  let concluded = 0
+  const toolStep = { marker: true }
+  const replayed = await definition.execute(
+    { patch: { path: 'b' } },
+    {
+      callId: 'outer-conclude',
+      agent,
+      signal: new AbortController().signal,
+      toolStep,
+      concludeTurn() {
+        concluded += 1
+      },
+    },
+  )
+  assert.equal(replayed.ok, true)
+  assert.equal(concluded, 1)
+  assert.equal(captured.toolStep, toolStep)
 })
 
-test('结果上限：没有 toolResultPruner 服务时退回出厂阈值 8192，不炸', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ withPruner: false })
-    const handle = apply(host.ctx, { log: false })
-    assert.equal(handle.optimize.view().prunerThreshold, 8192)
-  })
+test('重放保留内层非文本内容块，render 原样带图', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  const imageBlock = { type: 'image', attachment: { attachmentId: 'img-1' } }
+  host.tools.execute = async (input) => {
+    const callId = input.calls[0].id
+    return {
+      results: [{
+        callId,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: 'caption' }, imageBlock],
+        },
+      }],
+      additionalContexts: [],
+      concluded: false,
+    }
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read_image', arguments: largeArgs({ path: 'a' }), callId: 'c-rich', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  const replayed = await definition.execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-rich', agent, signal: new AbortController().signal },
+  )
+  assert.equal(replayed.ok, true)
+  assert.deepEqual(replayed.content[1], imageBlock)
+  const rendered = definition.output.render({}, replayed)
+  assert.match(rendered[0].text, /retry_tool replayed read_image/)
+  assert.deepEqual(rendered[2], imageBlock)
 })
 
-test('失败重放：失败被记账，失败结果后面挂一行短提示', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-r')
-    const exec = { name: 'edit', callId: 'c1', arguments: { path: '/a', old: 'x' }, agent }
-    const decision = await host.waterfall(
-      'tools/post-execute',
-      [exec, errResult('invalid arguments: missing required property "new"')],
-      () => ({ kind: 'accept' }),
-    )
-    assert.match(decision.content[0].text, /retry_tool/)
-    assert.match(decision.content[0].text, /new/)
-    assert.equal(handle.optimize.retrySlots.peek('sess-r').name, 'edit')
-    assert.equal(handle.optimize.stats.hints, 1)
+test('并行纠偏不提示固定不安全的工具，参数相关的分类器按实际参数判断', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.extraTools.set('document_recalculate', { name: 'document_recalculate', isConcurrencySafe: () => false })
+  for (const step of [1, 2, 3]) {
+    host.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 1, step, name: 'document_recalculate', arguments: '{}' },
+    }])
+  }
+  const quiet = await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 4, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.deepEqual(quiet.messages, [])
+
+  const host2 = createHost()
+  apply(host2.ctx, { persist: false })
+  host2.extraTools.set('maybe', {
+    name: 'maybe',
+    isConcurrencySafe: (args) => args?.safe === true,
   })
+  for (const step of [1, 2, 3]) {
+    host2.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 1, step, name: 'maybe', arguments: '{"safe":false}' },
+    }])
+  }
+  const unsafe = await host2.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 4, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.deepEqual(unsafe.messages, [])
 })
 
-test('失败重放：retry_tool 用合并后的参数重跑，并把结果交回模型', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const tool = host.tools
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-r2')
+test('并行提醒插在 runtime-context 快照之前，并保留 startsRequestSeries', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.extraTools.set('read', { name: 'read', isConcurrencySafe: () => true })
+  for (const step of [1, 2, 3]) {
+    host.emit('session/event', [{ id: 'sess-test' }, {
+      type: 'tool/call',
+      data: { turn: 1, step, name: 'read', arguments: '{}' },
+    }])
+  }
+  const input = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }
+  const snapshot = {
+    id: 'snap',
+    role: 'user',
+    content: [{ type: 'text', text: 'runtime' }],
+    source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+  }
+  const decision = await host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step: 4, messages: [input, snapshot] }],
+    () => ({ kind: 'enter', messages: [input, snapshot], startsRequestSeries: true }),
+  )
+  assert.equal(decision.startsRequestSeries, true)
+  assert.equal(decision.messages.length, 3)
+  assert.equal(decision.messages[0], input)
+  assert.match(decision.messages[1].content[0].text, /3 steps in a row/)
+  assert.equal(decision.messages[2], snapshot)
+})
+
+test('重放上下文在 block/value 决策下仍转发；批量异常 partial 的上下文也不丢', async () => {
+  const contextOf = (id) => ({ id, role: 'user', content: [{ type: 'text', text: id }], source: { kind: 'user' } })
+  const recordFailure = async (host, agent, code = 'c-fail') => {
     await host.waterfall(
       'tools/post-execute',
-      [{ name: 'edit', callId: 'c1', arguments: { path: '/a', old: 'x' }, agent }, errResult('"new" must be a string')],
+      [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: code, agent }, argFailure()],
       () => ({ kind: 'accept' }),
     )
-    const result = await tool.get(RETRY_TOOL).execute({ patch: { new: 'y' } }, { agent })
-    assert.equal(result.ok, true)
-    assert.equal(result.tool, 'edit')
-    assert.equal(host.executed.length, 1)
-    assert.deepEqual(host.executed[0].arguments, { path: '/a', old: 'x', new: 'y' })
-    assert.match(result.replay, /ran edit/)
-    assert.equal(handle.optimize.stats.retries, 1)
-  })
-})
-
-test('失败重放：没有记录、重放自己、tools 服务缺失，都给出可读理由而不抛', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-r3')
-    const noRecord = await host.tools.get(RETRY_TOOL).execute({ patch: {} }, { agent })
-    assert.equal(noRecord.ok, false)
-    assert.match(noRecord.replay, /no failed call recorded/)
-    const self = await host.tools.get(RETRY_TOOL).execute({ name: RETRY_TOOL }, { agent })
-    assert.equal(self.ok, false)
-  })
-})
-
-test('按需加载：藏掉非核心工具，核心与已解锁的留下；无变化时原样返回', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ toolSchemas: [{ name: 'univer', description: 'u', parameters: {} }] })
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.lazyTools.set(true)
-    const agent = makeAgent('sess-l')
-    const assembly = {
-      sections: [],
-      contexts: [],
-      variables: {},
-      tools: [
-        { name: 'read', description: 'r', parameters: {} },
-        { name: 'bash', description: 'b', parameters: {} },
-        { name: 'univer', description: 'u', parameters: {} },
-      ],
+  }
+  const okBatch = (input) => {
+    const callId = input.calls[0].id
+    return {
+      results: [{ callId, result: { isError: false, content: [{ type: 'text', text: 'DONE' }] } }],
+      additionalContexts: [contextMessage],
+      concluded: false,
     }
-    const filtered = await host.waterfall('system-prompt/assemble', [assembly, { scope: agent }], () => assembly)
-    assert.deepEqual(filtered.tools.map((tool) => tool.name), ['read', 'bash'])
-    assert.equal(assembly.tools.length, 3, '不许改原对象')
+  }
+  const signal = new AbortController().signal
 
-    // 解锁之后必须重新出现，且**顺序不变**。
-    await host.tools.get(LOAD_TOOL).execute({ names: ['univer'] }, { agent })
-    const after = await host.waterfall('system-prompt/assemble', [assembly, { scope: agent }], () => assembly)
-    assert.deepEqual(after.tools.map((tool) => tool.name), ['read', 'bash', 'univer'])
-  })
+  // block 决策：下游 block 允许携带 additionalContexts
+  const blockHost = createHost()
+  apply(blockHost.ctx, { persist: false })
+  const blockAgent = scopedAgent(blockHost, 'sess-block')
+  blockHost.tools.execute = async (input) => okBatch(input)
+  await recordFailure(blockHost, blockAgent)
+  const blockDef = blockHost.tools.get(RETRY_TOOL)
+  await blockDef.execute({ patch: { path: 'b' } }, { callId: 'outer-block', agent: blockAgent, signal })
+  const other = contextOf('ctx-other')
+  blockHost.addHandler('tools/post-execute', async () => ({
+    kind: 'block',
+    feedback: [{ type: 'text', text: 'blocked' }],
+    additionalContexts: [other],
+  }))
+  const blocked = await blockHost.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'outer-block', agent: blockAgent }, textResult('x')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(blocked.kind, 'block')
+  assert.deepEqual(blocked.additionalContexts, [other, contextMessage])
+
+  // accept + value：下游用 value 替换结果，我们的上下文仍要合并
+  const valueHost = createHost()
+  apply(valueHost.ctx, { persist: false })
+  const valueAgent = scopedAgent(valueHost, 'sess-value')
+  valueHost.tools.execute = async (input) => okBatch(input)
+  await recordFailure(valueHost, valueAgent)
+  await valueHost.tools.get(RETRY_TOOL).execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-value', agent: valueAgent, signal },
+  )
+  valueHost.addHandler('tools/post-execute', async () => ({
+    kind: 'accept',
+    value: { kept: true },
+    additionalContexts: [other],
+  }))
+  const valued = await valueHost.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'outer-value', agent: valueAgent }, textResult('x')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(valued.value, { kept: true })
+  assert.deepEqual(valued.additionalContexts, [other, contextMessage])
+
+  // 批量 execute 抛错时 partial.additionalContexts 仍要转发
+  const failHost = createHost()
+  apply(failHost.ctx, { persist: false })
+  const failAgent = scopedAgent(failHost, 'sess-partial')
+  await recordFailure(failHost, failAgent)
+  failHost.tools.execute = async () => {
+    const error = new Error('batch-boom')
+    error.partial = { results: [], additionalContexts: [contextMessage], concluded: false }
+    throw error
+  }
+  const failed = await failHost.tools.get(RETRY_TOOL).execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer-partial', agent: failAgent, signal },
+  )
+  assert.equal(failed.ok, false)
+  const recovered = await failHost.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'outer-partial', agent: failAgent }, textResult('x')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(recovered.additionalContexts, [contextMessage])
 })
 
-test('按需加载：全都在核心集里时返回**同一个对象**（不制造无谓差异）', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.lazyTools.set(true)
-    const agent = makeAgent()
-    const assembly = { sections: [], contexts: [], variables: {}, tools: [{ name: 'read', description: 'r', parameters: {} }] }
-    const filtered = await host.waterfall('system-prompt/assemble', [assembly, { scope: agent }], () => assembly)
-    assert.equal(filtered, assembly)
-  })
-})
-
-test('按需加载：关掉开关时瀑布完全不动工具表', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    apply(host.ctx, { log: false })
-    const assembly = { sections: [], contexts: [], variables: {}, tools: [{ name: 'univer', description: 'u', parameters: {} }] }
-    const filtered = await host.waterfall('system-prompt/assemble', [assembly, { scope: makeAgent() }], () => assembly)
-    assert.equal(filtered.tools.length, 1)
-  })
-})
-
-test('load_tools：list 给索引，names 解锁，全不认识时点名并指向 list', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ toolSchemas: [{ name: 'univer', description: 'u', parameters: {} }] })
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.lazyTools.set(true)
-    const agent = makeAgent('sess-l2')
-    // 假注册表里只有两个工具，但 load_tools 自己也算一个 → 其余都为"隐藏"。
-    const listed = await host.tools.get(LOAD_TOOL).execute({ list: true }, { agent })
-    assert.equal(listed.listed, true)
-    assert.match(listed.text, /Available but not loaded/)
-    const unknown = await host.tools.get(LOAD_TOOL).execute({ names: ['nope'] }, { agent })
-    assert.match(unknown.text, /nope/)
-    assert.match(unknown.text, /"list": true/)
-  })
-})
-
-test('复读抑制：连续空转插提醒，越过硬线停这一步，带工具调用则清零', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-p')
-    const session = { id: 'sess-p' }
-
-    host.emit('session/event', [session, assistantEvent('好。')])
-    host.emit('session/event', [session, assistantEvent('好')])
-    assert.equal(handle.optimize.repeat.runOf('sess-p'), 2)
-
-    const reminder = await host.waterfall('agent/pre-step', [{ agent, step: 3, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(reminder.kind, 'enter')
-    assert.equal(reminder.messages.length, 1)
-    assert.match(reminder.messages[0].content[0].text, /no tool call and no new content/)
-    assert.equal(handle.optimize.stats.repeats, 1)
-
-    // 再空转三次 → 越过硬线（默认 4）→ 停这一步。
-    host.emit('session/event', [session, assistantEvent('好')])
-    host.emit('session/event', [session, assistantEvent('好')])
-    host.emit('session/event', [session, assistantEvent('好')])
-    const stopped = await host.waterfall('agent/pre-step', [{ agent, step: 4, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(stopped.kind, 'reject')
-    assert.equal(handle.optimize.stats.stops, 1)
-
-    // 带工具调用 → 清零 → 不再插话。
-    host.emit('session/event', [session, assistantEvent('Let me read it', true)])
-    assert.equal(handle.optimize.repeat.runOf('sess-p'), 0)
-  })
-})
-
-test('提醒消息带上 v4 认的来源：kind 是生产者自有字符串，不是 plugin 包装', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-v4')
-    const session = { id: 'sess-v4' }
-
-    host.emit('session/event', [session, assistantEvent('好。')])
-    host.emit('session/event', [session, assistantEvent('好')])
-    const decision = await host.waterfall('agent/pre-step', [{ agent, step: 3, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(decision.messages.length, 1)
-
-    const { source } = decision.messages[0]
-    assert.equal(typeof source.kind, 'string')
-    assert.notEqual(source.kind, 'plugin', '会话格式 v4 明确拒绝 kind: "plugin"（本轮直接失败）')
-    assert.equal(source.plugin, undefined, 'v4 没有独立的 plugin 字段，插件名要并进 kind')
-    assert.equal(source.kind, 'plugin:exec-optimizer')
-  })
-})
-
-test('复读抑制：关掉开关后一条都不记', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.repeatGuard.set(false)
-    host.emit('session/event', [{ id: 's' }, assistantEvent('好。')])
-    assert.equal(handle.optimize.repeat.snapshot().sessions, 0)
-  })
-})
-
-test('复读抑制：新的一轮（step 1）清掉上一轮的连击与失败记录', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-clear')
-    host.emit('session/event', [{ id: 'sess-clear' }, assistantEvent('好。')])
-    await host.waterfall('tools/post-execute', [{ name: 'edit', callId: 'c', arguments: {}, agent }, errResult('"x" bad')], () => ({ kind: 'accept' }))
-    assert.ok(handle.optimize.repeat.runOf('sess-clear') > 0)
-    await host.waterfall('agent/pre-step', [{ agent, step: 1, turn: 2, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(handle.optimize.repeat.runOf('sess-clear'), 0)
-    assert.equal(handle.optimize.retrySlots.peek('sess-clear'), undefined)
-  })
-})
-
-test('提前压缩：默认关闭；打开后越过自定线才压，压完插一条说明', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ tokens: 400_000 })
-    const handle = apply(host.ctx, { autoCompactDefault: true, log: false })
-    const agent = makeAgent('sess-c')
-    const decision = await host.waterfall('agent/pre-step', [{ agent, step: 2, turn: 1, messages: [], signal: undefined }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(host.compactions.length, 1, '越过 300k 必须压一次')
-    assert.equal(handle.optimize.stats.compactions, 1)
-    assert.match(decision.messages[0].content[0].text, /auto-compacted early/)
-    // 冷却期内不再压。
-    await host.waterfall('agent/pre-step', [{ agent, step: 3, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(host.compactions.length, 1)
-  })
-})
-
-test('提前压缩：没到线不压；越过宿主线让给宿主；开关关着一次都不压', async () => {
-  await withTempHome(async () => {
-    const low = fakeHost({ tokens: 100_000 })
-    apply(low.ctx, { autoCompactDefault: true, log: false })
-    await low.waterfall('agent/pre-step', [{ agent: makeAgent('a'), step: 2, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(low.compactions.length, 0, '没到线不压')
-
-    const high = fakeHost({ tokens: 700_000 })
-    apply(high.ctx, { autoCompactDefault: true, log: false })
-    await high.waterfall('agent/pre-step', [{ agent: makeAgent('b'), step: 2, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(high.compactions.length, 0, '越过宿主线就该让给宿主')
-
-    const off = fakeHost({ tokens: 400_000 })
-    apply(off.ctx, { autoCompactDefault: false, log: false })
-    await off.waterfall('agent/pre-step', [{ agent: makeAgent('c'), step: 2, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(off.compactions.length, 0, '默认关闭')
-  })
-})
-
-test('提前压缩：压缩抛错只降级，不影响这一步', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ tokens: 400_000 })
-    host.services.compaction.compactNow = async () => {
-      throw new Error('busy')
+test('retryContexts 按 agent key + callId 隔离，不同 agent 相同 callId 不串话', async () => {
+  const host = createHost()
+  apply(host.ctx, { persist: false })
+  const a = scopedAgent(host, 'agent-a')
+  const b = scopedAgent(host, 'agent-b')
+  host.tools.execute = async (input) => {
+    const callId = input.calls[0].id
+    return {
+      results: [{ callId, result: { isError: false, content: [{ type: 'text', text: 'DONE' }] } }],
+      additionalContexts: [contextMessage],
+      concluded: false,
     }
-    const handle = apply(host.ctx, { autoCompactDefault: true, log: false })
-    const decision = await host.waterfall('agent/pre-step', [{ agent: makeAgent('sess-e'), step: 2, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(decision.kind, 'enter')
-    assert.equal(handle.optimize.stats.compactions, 0)
-    assert.ok(host.warnings.some((line) => line.includes('early compaction failed')))
-  })
+  }
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'fail-a', agent: a }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const definition = host.tools.get(RETRY_TOOL)
+  await definition.execute(
+    { patch: { path: 'b' } },
+    { callId: 'shared-id', agent: a, signal: new AbortController().signal },
+  )
+  const foreign = await host.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'shared-id', agent: b }, textResult('x')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(foreign.additionalContexts, undefined, 'B 不能读到 A 的重放上下文')
+  const own = await host.waterfall(
+    'tools/post-execute',
+    [{ name: RETRY_TOOL, arguments: {}, callId: 'shared-id', agent: a }, textResult('x')],
+    () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(own.additionalContexts, [contextMessage])
 })
 
-test('降级：一个钩子抛错不影响其它钩子，警告里点名是哪一段', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    // 让 systemPrompt.section 抛错：只有段落挂不上，其它照旧。
-    host.services.systemPrompt.section = () => {
-      throw new Error('section name taken')
+test('retry_tool 按 agent 作用域懒注册、成功后摘掉，其它 agent 看不到', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const makeScoped = (id) => {
+    /** @type {Map<string, object>} */
+    const map = new Map()
+    const tools = {
+      register(definition) {
+        if (map.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
+        map.set(definition.name, definition)
+        return () => map.delete(definition.name)
+      },
+      get(name) {
+        return map.get(name)
+      },
     }
-    const handle = apply(host.ctx, { log: false })
-    assert.ok(host.tools.has(RETRY_TOOL), '段落挂了不影响工具注册')
-    assert.ok(host.warnings.some((line) => line.includes('discipline section unavailable')))
-    assert.ok(handle.optimize)
-  })
-})
-
-test('诊断视图：计数、阈值、核心集都报得出来', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ prunerThreshold: 4096 })
-    const handle = apply(host.ctx, { log: false })
-    const view = handle.optimize.view()
-    assert.equal(view.prunerThreshold, 4096)
-    assert.equal(view.effectiveCap, 4096)
-    assert.equal(view.compactTokens, 300_000)
-    assert.equal(view.repeatStop, 4)
-    assert.ok(view.core.includes('read'))
-    assert.deepEqual(view.repeat, { sessions: 0, trips: 0 })
-  })
-})
-
-test('并行纠偏：连着三步单发可并行工具 → 下一步插一句提醒', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ batchable: ['read', 'grep'] })
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-batch')
-    const session = { id: 'sess-batch' }
-    for (const step of [1, 2, 3]) {
-      host.emit('session/event', [session, { type: 'tool/call', data: { turn: 1, step, name: 'read' } }])
+    return {
+      agent: { id, session: { id }, ctx: { get: (name) => (name === 'tools' ? tools : undefined) } },
+      map,
     }
-    const decision = await host.waterfall('agent/pre-step', [{ agent, step: 4, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(decision.messages.length, 1, '必须插一条提醒')
-    assert.match(decision.messages[0].content[0].text, /one `read` call/)
-    assert.equal(handle.optimize.stats.batchNudges, 1)
-    // 同一个 turn 内不再重复插话。
-    host.emit('session/event', [session, { type: 'tool/call', data: { turn: 1, step: 5, name: 'read' } }])
-    const again = await host.waterfall('agent/pre-step', [{ agent, step: 6, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(again.messages.length, 0)
+  }
+  const a = makeScoped('agent-a')
+  const b = makeScoped('agent-b')
+  host.tools.execute = async (input) => ({
+    results: [{ callId: input.calls[0].id, result: { isError: false, content: [{ type: 'text', text: 'OK' }] } }],
+    additionalContexts: [],
+    concluded: false,
   })
+  const fail = (agent, callId) => host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId, agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  const stepEnd = (id, step) => host.emit('session/event', [{ id }, { type: 'step/end', data: { turn: 1, step } }])
+  const preStep = (agent, step) => host.waterfall(
+    'agent/pre-step',
+    [{ agent, turn: 1, step, messages: [] }],
+    () => ({ kind: 'enter', messages: [] }),
+  )
+
+  await fail(a.agent, 'fail-1')
+  assert.equal(host.registered.has(RETRY_TOOL), false, '不应注册到全局作用域')
+  assert.equal(a.map.has(RETRY_TOOL), true)
+  assert.equal(b.map.has(RETRY_TOOL), false, '其它 agent 不承担 schema 成本')
+  assert.equal(handle.optimize.view().retryActive, 1)
+
+  // 下一步能看到它（fresh → step/end → pending → pre-step → offered），没被调用则再下一步摘掉。
+  stepEnd('agent-a', 2)
+  await preStep(a.agent, 3)
+  stepEnd('agent-a', 3)
+  assert.equal(a.map.has(RETRY_TOOL), false, '模型没调用就摘掉，schema 不再常驻')
+
+  // 再次失败后成功重放：step/end 立刻摘掉，并记下省下的参数字符。
+  await fail(a.agent, 'fail-2')
+  stepEnd('agent-a', 4)
+  await preStep(a.agent, 5)
+  const definition = a.map.get(RETRY_TOOL)
+  assert.ok(definition !== undefined)
+  const replayed = await definition.execute(
+    { patch: { path: 'b' } },
+    { callId: 'outer', agent: a.agent, signal: new AbortController().signal },
+  )
+  assert.equal(replayed.ok, true)
+  assert.equal(handle.optimize.stats.retrySuccesses, 1)
+  assert.equal(handle.optimize.stats.retryFailures, 0)
+  assert.ok(handle.optimize.stats.retryCharsSaved > 0)
+  assert.equal(handle.optimize.stats.retryRegistrations, 2)
+  stepEnd('agent-a', 5)
+  assert.equal(a.map.has(RETRY_TOOL), false, '成功后 step/end 摘掉')
 })
 
-test('并行纠偏：本来就必须串行的工具（没声明并行分类器）不提醒', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ batchable: [] })
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-serial')
-    for (const step of [1, 2, 3]) {
-      host.emit('session/event', [{ id: 'sess-serial' }, { type: 'tool/call', data: { turn: 1, step, name: 'write' } }])
-    }
-    const decision = await host.waterfall('agent/pre-step', [{ agent, step: 4, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(decision.messages.length, 0)
-    assert.equal(handle.optimize.stats.batchNudges, 0)
-  })
+test('关掉 retry 开关会立即摘掉工具；再打开仍等下一次失败才注册', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.tools.execute = async () => ({ results: [], additionalContexts: [], concluded: false })
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.ok(host.registered.has(RETRY_TOOL))
+  handle.toggles.retry.set(false)
+  assert.equal(host.registered.has(RETRY_TOOL), false)
+  handle.toggles.retry.set(true)
+  assert.equal(host.registered.has(RETRY_TOOL), false, '打开开关不等于立刻注册 schema')
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c2', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.ok(host.registered.has(RETRY_TOOL))
 })
 
-test('并行纠偏：开关关掉就一条都不记', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost({ batchable: ['read'] })
-    const handle = apply(host.ctx, { log: false })
-    handle.toggles.parallel.set(false)
-    for (const step of [1, 2, 3]) {
-      host.emit('session/event', [{ id: 's' }, { type: 'tool/call', data: { turn: 1, step, name: 'read' } }])
-    }
-    const decision = await host.waterfall('agent/pre-step', [{ agent: makeAgent('s'), step: 4, turn: 1, messages: [] }], () => ({ kind: 'enter', messages: [] }))
-    assert.equal(decision.messages.length, 0)
-  })
+test('失败记账要求 isError=true；只有 code=INVALID_ARGS 但 isError=false 不记也不提示', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  const fakeFailure = {
+    isError: false,
+    content: [{ type: 'text', text: 'Error: invalid arguments: missing required property "path"' }],
+    error: {
+      message: 'invalid arguments: missing required property "path"',
+      info: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+    },
+  }
+  const decision = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, fakeFailure],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.content, undefined)
+  assert.equal(handle.optimize.retrySlots.size(), 0)
+  assert.equal(host.registered.has(RETRY_TOOL), false)
+  assert.equal(handle.optimize.stats.hints, 0)
 })
 
-test('JSON 压缩：纯 JSON 先被压小，压完不再触发截断', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-json-a')
-    // 挑选尺寸：缩进版 > 上限，压完 < 上限——正好检验"先压缩、后截断"的顺序。
-    const rows = Array.from({ length: 140 }, (_, index) => ({ id: index, name: `item-${index}`, note: 'x'.repeat(20) }))
-    const pretty = JSON.stringify({ total: rows.length, rows }, null, 2)
-    assert.ok(pretty.length > 8192, `夹具要超过上限，实际 ${pretty.length}`)
-    const decision = await host.waterfall(
-      'tools/post-execute',
-      [{ name: 'mcp__demo__list', callId: 'call-json', arguments: {}, agent }, okResult(pretty)],
-      () => ({ kind: 'accept' }),
-    )
-    assert.equal(decision.kind, 'accept')
-    const out = decision.content.map((block) => block.text).join('')
-    assert.ok(out.length < pretty.length, '应当变小')
-    assert.ok(out.length < 8192, `压完应当装得下上限，实际 ${out.length}`)
-    assert.doesNotMatch(out, /exec-optimizer-spill|tool result middle pruned/, '压完就不该截断')
-    assert.deepEqual(JSON.parse(out), JSON.parse(pretty), '字段一个不能少')
-    assert.equal(handle.toggles.jsonCompact.get(), true)
-  })
+test('session/event 统计：批量合并省下的轮次、单发 step 与 toolCalls', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const call = (turn, step, name = 'read') => host.emit('session/event', [{ id: 'sess-test' }, {
+    type: 'tool/call',
+    data: { turn, step, name, arguments: '{}' },
+  }])
+  const stepEnd = (turn, step) => host.emit('session/event', [{ id: 'sess-test' }, {
+    type: 'step/end',
+    data: { turn, step },
+  }])
+  call(1, 1)
+  call(1, 1)
+  call(1, 1)
+  stepEnd(1, 1)
+  call(1, 2)
+  stepEnd(1, 2)
+  call(1, 3)
+  call(1, 4)
+  host.emit('session/event', [{ id: 'sess-test' }, { type: 'turn/end', data: { turn: 1 } }])
+  const view = handle.optimize.view()
+  assert.equal(view.toolCalls, 6)
+  assert.equal(view.batchSteps, 1)
+  assert.equal(view.batchCalls, 3)
+  assert.equal(view.batchRoundTripsSaved, 2)
+  assert.equal(view.singleCallSteps, 3)
+  assert.equal(view.batchNudges, 0)
+  assert.equal(view.retryActive, 0)
 })
 
-test('JSON 压缩：关掉开关原样放行；关掉结果截断也照样压缩', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    const handle = apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-json-b')
-    const rows = Array.from({ length: 140 }, (_, index) => ({ id: index, name: `item-${index}`, note: 'x'.repeat(20) }))
-    const pretty = JSON.stringify({ rows }, null, 2)
-    const exec = { name: 'mcp__demo__list', callId: 'call-json', arguments: {}, agent }
-
-    // 两段都关掉截断，只留 JSON 压缩做变量：否则"原样不变"会被截断打破。
-    handle.toggles.resultCap.set(false)
-    handle.toggles.jsonCompact.set(false)
-    const off = await host.waterfall('tools/post-execute', [exec, okResult(pretty)], () => ({ kind: 'accept' }))
-    const offText = off.content === undefined ? pretty : off.content.map((block) => block.text).join('')
-    assert.equal(offText, pretty, '关掉后就该逐字节不变')
-
-    handle.toggles.jsonCompact.set(true)
-    const capOff = await host.waterfall('tools/post-execute', [exec, okResult(pretty)], () => ({ kind: 'accept' }))
-    const out = capOff.content.map((block) => block.text).join('')
-    assert.ok(out.length < pretty.length, '截断关掉时，JSON 压缩仍要生效')
-    assert.deepEqual(JSON.parse(out), JSON.parse(pretty))
-  })
+test('宿主卸载插件时摘掉按需注册的 retry_tool', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host, 'sess-unload')
+  host.tools.execute = async () => ({ results: [], additionalContexts: [], concluded: false })
+  await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.ok(host.registered.has(RETRY_TOOL))
+  host.dispose()
+  assert.equal(host.registered.has(RETRY_TOOL), false)
+  assert.equal(handle.optimize.view().retryActive, 0)
 })
 
-test('JSON 压缩：不是整块 JSON 的结果一个字都不动', async () => {
-  await withTempHome(async () => {
-    const host = fakeHost()
-    apply(host.ctx, { log: false })
-    const agent = makeAgent('sess-json-c')
-    const mixed = `$ npm test\n{\n  "a": 1\n}\n\nexit 0\n${'y'.repeat(400)}`
-    const decision = await host.waterfall(
-      'tools/post-execute',
-      [{ name: 'bash', callId: 'call-mixed', arguments: {}, agent }, okResult(mixed)],
-      () => ({ kind: 'accept' }),
-    )
-    const out = decision.content === undefined ? mixed : decision.content.map((block) => block.text).join('')
-    assert.equal(out, mixed)
-  })
+test('tools.register 失败时不挂重放提示（不能引导模型调用不存在的工具）', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = scopedAgent(host)
+  host.tools.register = () => {
+    throw new Error('duplicate tool retry_tool')
+  }
+  const decision = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.content, undefined)
+  assert.equal(handle.optimize.retrySlots.size(), 1, '失败记录仍保留，但工具没注册成功')
+  assert.ok(host.warnings.some((line) => /registering retry_tool failed/.test(line)))
+  assert.equal(handle.optimize.stats.retrySkipped, 1)
+})
+
+test('没有 agent.ctx 的非规范宿主安全降级：不全局注册、不挂提示、warn 并记录跳过', async () => {
+  const host = createHost()
+  const handle = apply(host.ctx, { persist: false })
+  const agent = makeAgent('legacy-host')
+  const decision = await host.waterfall(
+    'tools/post-execute',
+    [{ name: 'read', arguments: largeArgs({ path: 'a' }), callId: 'c1', agent }, argFailure()],
+    () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.content, undefined, '不能引导模型调用不存在的 retry_tool')
+  assert.equal(host.registered.has(RETRY_TOOL), false, '绝不能回退全局注册')
+  assert.equal(handle.optimize.retrySlots.size(), 0, '无作用域时不记无用失败槽')
+  assert.equal(handle.optimize.stats.retrySkipped, 1)
+  assert.equal(handle.optimize.stats.hints, 0)
+  assert.ok(host.warnings.some((line) => /refusing to register globally/.test(line)))
+})
+
+test('运行统计持久化：重启后按 profile 恢复数字计数', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exec-persist-'))
+  const oldHome = process.env.DSH_HOME
+  const oldProfile = process.env.DSH_PROFILE
+  // 真实 Host 进程不继承 DSH_PROFILE；故意给错环境值，验证优先采用 profileContext。
+  process.env.DSH_HOME = join(dir, 'env-home')
+  process.env.DSH_PROFILE = 'env-ignored'
+  const first = createHost()
+  const second = createHost()
+  first.services.profileContext = { name: 'persist-test', home: dir }
+  second.services.profileContext = { name: 'persist-test', home: dir }
+  try {
+    const handle = apply(first.ctx, { persist: false, persistStats: true })
+    handle.optimize.stats.jsonCompactions = 7
+    handle.optimize.stats.jsonCharsSaved = 123
+    handle.optimize.stats.retrySuccesses = 2
+    assert.equal(handle.flushStats(), true)
+    const file = join(dir, 'exec-optimizer-stats-persist-test.json')
+    assert.equal(existsSync(file), true)
+    assert.equal(statSync(file).mode & 0o777, 0o600, '统计文件权限 0600')
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(saved.version, 1)
+    assert.equal(saved.stats.jsonCompactions, 7)
+    assert.equal(saved.stats.jsonCharsSaved, 123)
+    assert.equal(Object.hasOwn(saved, 'sessions'), false, '统计文件不保存任何会话内容')
+    assert.equal(existsSync(join(dir, 'env-home', 'exec-optimizer-stats-env-ignored.json')), false, '不采用错误 env profile')
+    const handle2 = apply(second.ctx, { persist: false, persistStats: true })
+    assert.equal(handle2.optimize.stats.jsonCompactions, 7)
+    assert.equal(handle2.optimize.stats.jsonCharsSaved, 123)
+    assert.equal(handle2.optimize.stats.retrySuccesses, 2)
+  } finally {
+    first.dispose()
+    second.dispose()
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    if (oldProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = oldProfile
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

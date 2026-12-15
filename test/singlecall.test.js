@@ -101,3 +101,42 @@ test('clear 丢掉一个会话', () => {
   pattern.clear('s')
   assert.equal(pattern.streak('s', batchable), undefined)
 })
+
+test('streak 把每一步的原始参数交给分类器（固定 false 的工具不得被提示合并）', () => {
+  const pattern = new CallPattern()
+  for (const step of [1, 2, 3]) {
+    pattern.note('s', {
+      turn: 1,
+      step,
+      name: 'write',
+      arguments: '{"path":"a","mode":"safe"}',
+    })
+  }
+  const seen = []
+  const hit = pattern.streak('s', (name, args) => {
+    seen.push([name, args])
+    return args === '{"path":"a","mode":"safe"}'
+  })
+  assert.equal(seen.length, 3)
+  assert.deepEqual(seen[0], ['write', '{"path":"a","mode":"safe"}'])
+  assert.deepEqual(hit, { steps: 3, name: 'write' })
+})
+
+test('超过参数记录上限的 step 交给分类器的参数是 undefined', () => {
+  const pattern = new CallPattern()
+  for (const step of [1, 2, 3]) {
+    pattern.note('s', {
+      turn: 1,
+      step,
+      name: 'read',
+      arguments: `"${'x'.repeat(5000)}"`,
+    })
+  }
+  const seen = []
+  const hit = pattern.streak('s', (name, args) => {
+    seen.push(args)
+    return false
+  })
+  assert.deepEqual(seen, [undefined])
+  assert.equal(hit, undefined)
+})

@@ -1,32 +1,20 @@
-# dsh-exec-optimizer —— 执行优化 · DSH bundle 补丁。
+# dsh-exec-optimizer —— 执行优化 · DSH 0.3.0-rc.2 bundle 补丁。
 #
 # 只插入一行：把这个插件挂到 Host 根部。
+# 优化挂在 `systemPrompt.section`、`tools/post-execute`、`tools.register`、
+# `session/event`、`agent/pre-step` 这些公开契约上，不包住模型调用。
 #
-# 为什么在根部：
-#   * 八项优化挂的是宿主公开契约的钩子（`system-prompt/assemble`、
-#     `tools/post-execute`、`session/event`、`agent/pre-step`）。
-#     这些钩子的作用域规则是"根上挂一次覆盖所有 agent"，也就不会随会话数增长。
-#   * 纪律段落要在所有 preset 上一致生效，且开关不变时逐字节稳定，不产生额外缓存失效。
-#   * **没有任何一处包住模型调用**（不碰 `llm/stream`、不改模型目录、不碰选择器）。
+# 2.1.x 保留三个在 0.3.0-rc.2 上契约可用的开关：
+#   * parallelDefault: true    —— 只加提示词段落与纠偏提醒 → 默认开。
+#   * retryDefault: true       —— 失败记录 + retry_tool 按 agent 作用域懒注册/批量重放，
+#                                 提示仅下一步有效；没有 agent.ctx 时安全跳过 → 默认开。
+#   * jsonCompactDefault: true —— 只去整块 JSON 字符串外的空白，字节级保真 → 默认开。
 #
-# 默认值的取舍只有一条标准：失败方向必须是"跟原来一样"。
-#   * parallelDefault: true     —— 只加文字、不改既有行为 → 默认开。
-#   * retryDefault: true        —— 加一个 575 字符的工具 + 失败结果后一行提示 → 默认开。
-#   * resultCapDefault: true    —— 改结果但全文落盘可原样取回 → 默认开。
-#   * jsonCompactDefault: true  —— 只去 JSON 字符串外的空白，字节级无损 → 默认开。
-#   * cacheSafeDefault: true    —— 让内置裁剪器无事可做，已发前缀不被改写 → 默认开。
-#   * repeatGuardDefault: true  —— 只在连续空转时插话 → 默认开。
-#   * lazyToolsDefault: false   —— 工具表变化会重建一次前缀缓存 → 默认关。
-#   * autoCompactDefault: false —— 压缩要花一次摘要调用并改写历史 → 默认关。
-#
-# 开关状态记在 <DSH_HOME>/exec-optimizer.json 里（persist: true 时），重启后保持。
-# log: false —— 排查"到底生效没生效"时改成 true。
-#
-# 下面几个是"默认关但值得知道"的数字型配置（改这里，不在面板里）：
-#   resultCapChars: 8192       结果上限（字符）；cacheSafe 打开时取它与内置裁剪器阈值的较小值。
-#   autoCompactTokens: 300000  提前自动压缩的触发线；宿主默认线是 678,464。
-#   repeatStopAfter: 4         复读连击到这个数就停这一步；0 = 只提醒不停。
-#   lazyCore: ''               核心工具名单（逗号分隔）；留空用内置默认。
+# 工具结果截断/落盘交给 dsh-tool-token-optimizer；通用按需加载（隐藏其它工具 schema）
+# 未恢复、提前压缩与复读抑制由宿主插件负责（详见 README / CHANGELOG）。
+# 面板/GET 端点暴露运行统计；benchmark 见 bench-report.md。
+# 开关状态记在 <DSH_HOME>/exec-optimizer.json（persist: true）；未知键会被拒绝，
+# 旧版本遗留的开关会在加载时自动清理。
 
 - insert:
     - id: exec-optimizer
@@ -34,15 +22,7 @@
       config:
         parallelDefault: true
         retryDefault: true
-        resultCapDefault: true
         jsonCompactDefault: true
-        cacheSafeDefault: true
-        repeatGuardDefault: true
-        lazyToolsDefault: false
-        autoCompactDefault: false
-        resultCapChars: 8192
-        autoCompactTokens: 300000
-        repeatStopAfter: 4
-        lazyCore: ''
         persist: true
+        persistStats: true
         log: false
